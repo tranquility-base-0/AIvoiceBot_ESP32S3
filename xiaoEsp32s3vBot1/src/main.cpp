@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include "secrets.h"
 #include <WiFi.h>
+#include <WiFiMulti.h>
 #include <WiFiClientSecure.h>
 #include <esp_sleep.h>
 #include <esp_heap_caps.h>
@@ -20,6 +21,44 @@
 #ifndef WIFI_PASSWORD
 #define WIFI_PASSWORD password
 #endif
+
+struct WifiCred {
+  const char* ssid;
+  const char* password;
+};
+
+static WiFiMulti wifiMulti;
+static unsigned long lastWifiRetryMs = 0;
+
+static void registerWifiNetworks() {
+  int count = 0;
+  if (WIFI_SSID && WIFI_SSID[0] != '\0') {
+    wifiMulti.addAP(WIFI_SSID, WIFI_PASSWORD);
+    count++;
+  }
+#ifdef WIFI_SSID_2
+  wifiMulti.addAP(WIFI_SSID_2, WIFI_PASSWORD_2);
+  count++;
+#endif
+#ifdef WIFI_SSID_3
+  wifiMulti.addAP(WIFI_SSID_3, WIFI_PASSWORD_3);
+  count++;
+#endif
+#ifdef WIFI_SSID_4
+  wifiMulti.addAP(WIFI_SSID_4, WIFI_PASSWORD_4);
+  count++;
+#endif
+#ifdef WIFI_EXTRA_NETWORKS
+  static const WifiCred extraNets[] = { WIFI_EXTRA_NETWORKS };
+  for (size_t i = 0; i < sizeof(extraNets) / sizeof(extraNets[0]); i++) {
+    if (extraNets[i].ssid && extraNets[i].ssid[0] != '\0') {
+      wifiMulti.addAP(extraNets[i].ssid, extraNets[i].password);
+      count++;
+    }
+  }
+#endif
+  Serial.printf("[WiFi] Registered %d network(s) with WiFiMulti\n", count);
+}
 
 // =============================================================================
 // PIN ASSIGNMENTS & HARDWARE CONFIG (Canonical XIAO ESP32-S3 Mapping)
@@ -1310,10 +1349,20 @@ static bool checkButtonStop() {
 static void playLittleFsSfx(const String& sfxName) {
   if (sfxName.length() == 0) return;
 
+  String lowerName = sfxName;
+  lowerName.toLowerCase();
+  bool isChime = (lowerName.indexOf("chime") >= 0);
+
   // Invariant 5: Gate mic before speaker playback
   isSpeaking = true;
   currentState = STATE_SPEAKING;
-  displayFaceSetState(FACE_SPEAKING);
+  if (isChime) {
+    // Keep mouth still during chimes (even when exiting FACE_SPEAKING like radio mode)
+    displayFaceSetSpeakLevel(0.0f);
+    displayFaceSetState(FACE_LISTENING);
+  } else {
+    displayFaceSetState(FACE_SPEAKING);
+  }
   i2s_stop(I2S_MIC_PORT);
 
   String pretty = sfxName;
@@ -1331,7 +1380,7 @@ static void playLittleFsSfx(const String& sfxName) {
                         psramPlayBuf,
                         HTTP_STREAM_BUF_SIZE,
                         1.5f,
-                        displayFaceSetSpeakLevel,
+                        isChime ? nullptr : displayFaceSetSpeakLevel,
                         pumpWsDuringSfx,
                         checkButtonStop);
 
@@ -1549,6 +1598,14 @@ static void wakeFromSleep(const char* reason) {
 
   lastActivityMs = millis();
   pinMode(WAKE_BUTTON_PIN, INPUT_PULLUP);
+  if (WiFi.status() != WL_CONNECTED) {
+    displayFaceSetStatus("Reconnecting Wi-Fi...");
+    Serial.println("[WAKE] Wi-Fi dropped during sleep — scanning known networks...");
+    if (wifiMulti.run(6000) == WL_CONNECTED) {
+      Serial.printf("[WAKE] Wi-Fi connected: %s (%s, RSSI %d dBm)\n",
+                    WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(), WiFi.RSSI());
+    }
+  }
   displayFaceSetStatus("Connecting Deepgram...");
   lastActivityMs = millis();
   currentState = STATE_LISTENING;
@@ -2006,13 +2063,13 @@ void setup() {
 
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false); // Disable Wi-Fi modem sleep to prevent 100-300ms streaming stalls
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  Serial.print("Connecting to Wi-Fi...");
-  int wifiTimeout = 0;
-  while (WiFi.status() != WL_CONNECTED && wifiTimeout < 30) {
-    delay(500);
+  registerWifiNetworks();
+  Serial.print("Connecting to Wi-Fi (WiFiMulti)...");
+  int wifiAttempt = 0;
+  while (wifiMulti.run(5000) != WL_CONNECTED && wifiAttempt < 4) {
     Serial.print(".");
-    wifiTimeout++;
+    wifiAttempt++;
+    delay(250);
   }
 
   if (WiFi.status() != WL_CONNECTED) {
@@ -2021,7 +2078,8 @@ void setup() {
     ESP.restart();
   }
   Serial.println(" Connected!");
-  Serial.printf("IP: %s, RSSI: %d dBm\n", WiFi.localIP().toString().c_str(), WiFi.RSSI());
+  Serial.printf("SSID: %s | IP: %s | RSSI: %d dBm\n",
+                WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(), WiFi.RSSI());
 
   // Start async NTP real-time clock sync (US Eastern Time; adjusts DST automatically)
   configTzTime("EST5EDT,M3.2.0,M11.1.0", "pool.ntp.org", "time.nist.gov");
@@ -2145,6 +2203,25 @@ void loop() {
       advanceUsageBucketsAndPublish();
       lastSleepBucketMs = millis();
     }
+    return;
+  }
+
+  // Auto-reconnect / roam across known WiFiMulti networks if Wi-Fi drops while listening
+  if (currentState == STATE_LISTENING && !isSpeaking && WiFi.status() != WL_CONNECTED) {
+    if (millis() - lastWifiRetryMs >= 8000) {
+      lastWifiRetryMs = millis();
+      pauseDeepgramWSS();
+      displayFaceSetStatus("Reconnecting Wi-Fi...");
+      Serial.println("[WiFi] Connection lost — scanning known networks...");
+      if (wifiMulti.run(5000) == WL_CONNECTED) {
+        Serial.printf("[WiFi] Reconnected: %s | IP: %s | RSSI: %d dBm\n",
+                      WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(), WiFi.RSSI());
+        displayFaceSetStatus("Connecting Deepgram...");
+        lastActivityMs = millis();
+        resumeDeepgramWSS();
+      }
+    }
+    delay(20);
     return;
   }
 

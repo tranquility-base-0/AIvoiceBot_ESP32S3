@@ -1,13 +1,10 @@
-## 1. Repository Boundaries & Non-Destructive Rules
+## 1. Repository Boundaries & Secrets Hygiene
 
-1. **Read-Only Historical Targets:**
-   - `previousDraft/` — **DO NOT** modify, move, or delete. Use strictly as a reference for pinouts, persona prompts (`system_prompt.txt` / `.json`), and earlier WebSocket/API experiments.
-   - `xiaoEsp32s3vBot0/` — **DO NOT** modify unless explicitly asked. Treat as the frozen baseline snapshot.
-2. **Active Development Targets:**
-   - `xiaoEsp32s3vBot1/` — **Track A (Standalone Cloud Bot):** Direct ESP32-S3 pipeline (`INMP441` -> Deepgram WSS -> Groq LLM HTTPS -> Groq/Cloud TTS HTTPS -> `MAX98357A`). Focus here is fixing WAV header parsing, HTTP short-read alignment, I2S DMA lifecycle, and TLS heap fragmentation.
-   - `xiaoEsp32s3vBot2/` — **Track B Firmware (Local LAN Audio Terminal):** Zero-TLS, thin WebSocket PCM transceiver (`ws://<HOST_IP>:8765/ws/audio`). No on-chip HTTPS, JSON, or WAV parsing.
-   - `host_bridge/` — **Track B Host Server (Python):** Local FastAPI/WebSocket daemon running STT (`faster-whisper` or Deepgram proxy), **Groq LLM**, and **Kokoro-ONNX** (`24000 Hz` `s16le` PCM streaming) + optional DSP/glitch hooks.
-3. **Secrets Hygiene:**
+1. **Active Development Targets:**
+   - `xiaoEsp32s3vBot1/` — **Track A (Standalone Cloud Bot — Primary Active Target):** Direct ESP32-S3 pipeline (`INMP441` -> Deepgram Nova-3 `language=multi` WSS -> Groq `openai/gpt-oss-20b` HTTPS -> Deepgram Aura-2 TTS HTTPS -> `MAX98357A`), plus ST7789V2 Core-0 PSRAM display engine (`display_face.h/.cpp`, 7 faces, RB2140 Wayfarers, Space Suit, Info Screen, 8 screensavers), custom 8 MB LittleFS WAV/MP3 SFX (`sfx_player.h/.cpp`), zero-TLS SomaFM HTTP radio (`radio_player.h/.cpp`), `WiFiMulti` roaming, and low-credit alerts.
+   - `xiaoEsp32s3vBot2/` — **Track B Firmware (Local LAN Audio Terminal — Postponed):** Zero-TLS, thin WebSocket PCM transceiver (`ws://<HOST_IP>:8765/ws/audio`). No on-chip HTTPS, JSON, or WAV parsing.
+   - `host_bridge/` — **Track B Host Server (Python — Postponed):** Local FastAPI/WebSocket daemon running STT (`faster-whisper` or Deepgram proxy), **Groq LLM**, and **Kokoro-ONNX** (`24000 Hz` `s16le` PCM streaming) + optional DSP/glitch hooks.
+2. **Secrets Hygiene:**
    - **NEVER** commit real Wi-Fi SSIDs/passwords, Deepgram keys, or Groq API keys.
    - Firmware projects must read credentials from `include/secrets.h` (git-ignored) and provide a committed `include/secrets.example.h`.
    - Python host code must read credentials from `host_bridge/.env` (git-ignored) and provide `host_bridge/.env.example`.
@@ -17,24 +14,31 @@
 ## 2. Target Hardware & Pinout Specification
 
 * **Board:** Seeed Studio XIAO ESP32-S3 (`seeed_xiao_esp32s3`)
-* **Memory:** 8 MB Quad SPI Flash, 8 MB Octal PSRAM (`-DBOARD_HAS_PSRAM`, `board_build.arduino.memory_type = qio_opi`)
-* **Audio Input (`I2S_NUM_0`):** `INMP441` MEMS Microphone (`16000 Hz`, 16-bit mono PCM derived from 32-bit I2S frame shifted `>> 11`)
-* **Audio Output (`I2S_NUM_1`):** `MAX98357A` I2S Class-D Amplifier (`24000 Hz` default for Kokoro-ONNX / cloud TTS, 16-bit mono PCM)
+* **Memory & Partitions:** 8 MB Quad SPI Flash (`partitions_8mb_littlefs.csv`: 3 MB app + 4.875 MB LittleFS), 8 MB Octal PSRAM (`-DBOARD_HAS_PSRAM`, `board_build.arduino.memory_type = qio_opi`)
+* **Audio Input (`I2S_NUM_0`):** `INMP441` MEMS Microphone (`16000 Hz`, 16-bit mono PCM derived from 32-bit I2S frame DC-centered & shifted `>> 13`)
+* **Audio Output (`I2S_NUM_1`):** `MAX98357A` I2S Class-D Amplifier (`16000 Hz` Aura-2 TTS / `22050–44100 Hz` MP3 & SomaFM, 16-bit mono PCM; `2.8×` soft-limited speech gain, `0.65×` SomaFM music gain)
+* **Display (`SPI2`, 40 MHz):** `1.69"` `240×280` ST7789V2 IPS TFT (landscape `280×240`, `offset_y = 20`, `invert = true`, PSRAM framebuffer sprite)
 
-### Canonical Pin Mapping (Verified against `xiaoEsp32s3vBot0` and `xiaoEsp32s3vBot1`)
-| Bus | Peripheral | Signal | GPIO Pin | Direction |
-| :--- | :--- | :--- | :--- | :--- |
-| `I2S_NUM_0` | `INMP441` Mic | `SCK` (BCLK) | `GPIO 6` | Output from ESP32 |
-| `I2S_NUM_0` | `INMP441` Mic | `WS` (LRC) | `GPIO 5` | Output from ESP32 |
-| `I2S_NUM_0` | `INMP441` Mic | `SD` (DOUT) | `GPIO 4` | Input to ESP32 (`L/R` -> GND) |
-| `I2S_NUM_1` | `MAX98357A` Amp | `BCLK` | `GPIO 8` | Output from ESP32 |
-| `I2S_NUM_1` | `MAX98357A` Amp | `LRC` (WS) | `GPIO 7` | Output from ESP32 |
-| `I2S_NUM_1` | `MAX98357A` Amp | `DIN` | `GPIO 9` | Output from ESP32 |
+### Canonical Pin Mapping (Verified against `xiaoEsp32s3vBot1`)
+| Bus | Peripheral | Signal | XIAO Pin | GPIO Pin | Direction |
+| :--- | :--- | :--- | :---: | :--- | :--- |
+| `I2S_NUM_0` | `INMP441` Mic | `SCK` (BCLK) | `D5` | `GPIO 6` | Output from ESP32 |
+| `I2S_NUM_0` | `INMP441` Mic | `WS` (LRC) | `D4` | `GPIO 5` | Output from ESP32 |
+| `I2S_NUM_0` | `INMP441` Mic | `SD` (DOUT) | `D3` | `GPIO 4` | Input to ESP32 (`L/R` -> GND) |
+| `I2S_NUM_1` | `MAX98357A` Amp | `BCLK` | `D9` | `GPIO 8` | Output from ESP32 |
+| `I2S_NUM_1` | `MAX98357A` Amp | `LRC` (WS) | `D8` | `GPIO 7` | Output from ESP32 |
+| `I2S_NUM_1` | `MAX98357A` Amp | `DIN` | `D10` | `GPIO 9` | Output from ESP32 |
+| `SPI2` | `ST7789V2` TFT | `CLK` (SCLK) | `D0` | `GPIO 1` | Output from ESP32 |
+| `SPI2` | `ST7789V2` TFT | `MOSI` (DIN) | `D1` | `GPIO 2` | Output from ESP32 |
+| `SPI2` | `ST7789V2` TFT | `RST` | `D2` | `GPIO 3` | Output from ESP32 |
+| `SPI2` | `ST7789V2` TFT | `DC` | `D6` | `GPIO 43` | Output from ESP32 |
+| `SPI2` | `ST7789V2` TFT | `CS` | `D7` | `GPIO 44` | Output from ESP32 |
+| `GPIO` | Onboard `B` Button | `BOOT` | Onboard | `GPIO 0` | Input (`INPUT_PULLUP`) |
 
-### Persona & Prompt Notes (Recovered from `previousDraft/` and `xiaoEsp32s3vBot1/`)
-* Earlier prototypes in `previousDraft/voicebot_xiaoesp32s3-main/` included `<SPIFFS.h>` for local asset experiments, while `previousDraft/websocketTest_xiaoesp32s3-main/` and `xiaoEsp32s3vBot1/` embedded two character personas directly in `SYSTEM_PROMPT`:
+### Persona & Prompt Notes (`xiaoEsp32s3vBot1/` & `host_bridge/`)
+* Two character personas are defined in `xiaoEsp32s3vBot1/src/main.cpp` (`SYSTEM_PROMPT`) and `host_bridge/personas/system_prompt.txt`:
   1. **TARS (Default):** Dry, witty, pragmatic exploration mission AI speaking in a concise 1–3 sentence monotone style optimized for audio links.
-  2. **Max Headroom (Alternate / Glitch Persona):** Sarcastic, witty 1980s computer-generated TV host broadcasting live from Network 23 with voice buffer skips, phrase repeats, and digitized interjections (`*bzzzt*`, `*th-thump*`). Preserved in `host_bridge/personas/system_prompt.txt` alongside the optional `ENABLE_GLITCH_DSP` audio post-processor.
+  2. **Max Headroom (Alternate / Glitch Persona):** Sarcastic, witty 1980s computer-generated TV host broadcasting live from Network 23 with voice buffer skips, phrase repeats, and digitized interjections (`*bzzzt*`, `*th-thump*`), paired with the optional `ENABLE_GLITCH_DSP` audio post-processor in `host_bridge/`.
 
 ---
 
@@ -69,6 +73,11 @@ During chunked HTTPS transfers, `stream->available()` often returns `0` temporar
 * **Compile Track A (Standalone Cloud):**
   ```bash
   pio run -d xiaoEsp32s3vBot1
+  ```
+* **Upload Track A LittleFS & Firmware (ALWAYS two separate invocations — never combine `-t upload -t uploadfs`):**
+  ```bash
+  pio run -d xiaoEsp32s3vBot1 -t uploadfs
+  pio run -d xiaoEsp32s3vBot1 -t upload
   ```
 * **Compile Track B (Local LAN Terminal):**
   ```bash

@@ -1,6 +1,7 @@
 #include "display_face.h"
 #include "helmet_sprite.h"
 #include "goose_sprite.h"
+#include "wayfarer_sprite.h"
 
 #include <LovyanGFX.hpp>
 #include <WiFi.h>
@@ -293,39 +294,106 @@ static void drawStatusBar(const UiSharedState& st, int w, uint16_t barBg) {
   }
 
   // Dark pill backdrop so top bar remains crisp even on bright SpongeBob / Ghibli backgrounds
-  canvas.fillRoundRect(18, 4, w - 36, 20, 8, barBg);
+  bool alertOn = st.usage.creditAlertActive;
+  bool alertPulse = alertOn && (((millis() / 450) & 1) == 0);
+  uint16_t pillBg = alertPulse ? rgb565(68, 12, 16) : barBg;
+  canvas.fillRoundRect(18, 4, w - 36, 20, 8, pillBg);
+  if (alertOn) {
+    canvas.drawRoundRect(18, 4, w - 36, 20, 8, alertPulse ? rgb565(255, 75, 75) : rgb565(180, 45, 45));
+  }
 
-  canvas.fillCircle(28, yTop + 6, 4, dotCol);
+  canvas.fillCircle(28, yTop + 6, 4, alertOn ? rgb565(255, 65, 65) : dotCol);
   canvas.setTextFont(2);
   canvas.setTextSize(1);
-  canvas.setTextColor(rgb565(220, 234, 248), barBg);
+  canvas.setTextColor(rgb565(220, 234, 248), pillBg);
   canvas.setTextDatum(top_left);
   canvas.drawString(label, 37, yTop - 1);
 
-  // Full provider name (e.g., "Groq 994/d" or "Groq 7.6k") — auto-switches with llmProvider
+  // Full provider name (e.g., "Groq 994/d") or pulsing low-credit alert badge
   char statBuf[40];
-  const char* prov = st.usage.llmProvider[0] ? st.usage.llmProvider : "LLM";
-  if (st.usage.llmReqRem >= 0 && st.usage.llmReqLimit > 0) {
-    if (st.usage.llmReqRem >= 1000) {
-      snprintf(statBuf, sizeof(statBuf), "%s %.1fk/d", prov, st.usage.llmReqRem / 1000.0f);
-    } else {
-      snprintf(statBuf, sizeof(statBuf), "%s %d/d", prov, st.usage.llmReqRem);
-    }
-  } else if (st.usage.llmTokRem >= 0) {
-    if (st.usage.llmTokRem >= 1000) {
-      snprintf(statBuf, sizeof(statBuf), "%s %.1fk", prov, st.usage.llmTokRem / 1000.0f);
-    } else {
-      snprintf(statBuf, sizeof(statBuf), "%s %d", prov, st.usage.llmTokRem);
-    }
+  if (alertOn && st.usage.creditAlertBadge[0]) {
+    snprintf(statBuf, sizeof(statBuf), "! %s", st.usage.creditAlertBadge);
+    canvas.setTextColor(alertPulse ? rgb565(255, 225, 95) : rgb565(255, 105, 95), pillBg);
   } else {
-    snprintf(statBuf, sizeof(statBuf), "%s", prov);
+    const char* prov = st.usage.llmProvider[0] ? st.usage.llmProvider : "LLM";
+    if (st.usage.llmReqRem >= 0 && st.usage.llmReqLimit > 0) {
+      if (st.usage.llmReqRem >= 1000) {
+        snprintf(statBuf, sizeof(statBuf), "%s %.1fk/d", prov, st.usage.llmReqRem / 1000.0f);
+      } else {
+        snprintf(statBuf, sizeof(statBuf), "%s %d/d", prov, st.usage.llmReqRem);
+      }
+    } else if (st.usage.llmTokRem >= 0) {
+      if (st.usage.llmTokRem >= 1000) {
+        snprintf(statBuf, sizeof(statBuf), "%s %.1fk", prov, st.usage.llmTokRem / 1000.0f);
+      } else {
+        snprintf(statBuf, sizeof(statBuf), "%s %d", prov, st.usage.llmTokRem);
+      }
+    } else {
+      snprintf(statBuf, sizeof(statBuf), "%s", prov);
+    }
+    canvas.setTextColor(rgb565(165, 192, 220), pillBg);
   }
 
-  canvas.setTextColor(rgb565(165, 192, 220), barBg);
   canvas.setTextDatum(top_right);
   canvas.drawString(statBuf, w - 48, yTop - 1);
 
   drawWifiBars(w - 43, yTop, anim.cachedRssi);
+}
+
+// Normalize UTF-8 Spanish accents & typographic punctuation to crisp 7-bit ASCII
+// for LovyanGFX TextFont(2), while keeping full UTF-8 intact for Deepgram TTS.
+static void sanitizeCaptionUtf8(const char* src, char* dst, size_t dstSize) {
+  if (!dst || dstSize == 0) return;
+  size_t out = 0;
+  const unsigned char* s = (const unsigned char*)src;
+  while (*s && out + 1 < dstSize) {
+    unsigned char c = *s++;
+    if (c < 0x80) {
+      dst[out++] = (char)c;
+    } else if (c == 0xC2 && *s) {
+      unsigned char c2 = *s++;
+      if (c2 == 0xA1 || c2 == 0xBF) {
+        // Omit inverted Spanish punctuation (¡ ¿) on compact 2-line caption card
+      } else if (c2 == 0xA0) {
+        dst[out++] = ' ';
+      }
+    } else if (c == 0xC3 && *s) {
+      unsigned char c2 = *s++;
+      char rep = 0;
+      switch (c2) {
+        case 0x80: case 0x81: case 0x82: case 0x83: case 0x84: rep = 'A'; break;
+        case 0x88: case 0x89: case 0x8A: case 0x8B: rep = 'E'; break;
+        case 0x8C: case 0x8D: case 0x8E: case 0x8F: rep = 'I'; break;
+        case 0x91: rep = 'N'; break;
+        case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: rep = 'O'; break;
+        case 0x99: case 0x9A: case 0x9B: case 0x9C: rep = 'U'; break;
+        case 0xA0: case 0xA1: case 0xA2: case 0xA3: case 0xA4: rep = 'a'; break;
+        case 0xA8: case 0xA9: case 0xAA: case 0xAB: rep = 'e'; break;
+        case 0xAC: case 0xAD: case 0xAE: case 0xAF: rep = 'i'; break;
+        case 0xB1: rep = 'n'; break;
+        case 0xB2: case 0xB3: case 0xB4: case 0xB5: case 0xB6: rep = 'o'; break;
+        case 0xB9: case 0xBA: case 0xBB: case 0xBC: rep = 'u'; break;
+        default: break;
+      }
+      if (rep) dst[out++] = rep;
+    } else if (c == 0xE2 && s[0] == 0x80 && s[1]) {
+      unsigned char c3 = s[1];
+      s += 2;
+      if (c3 == 0x93 || c3 == 0x94) dst[out++] = '-';
+      else if (c3 == 0x98 || c3 == 0x99) dst[out++] = '\'';
+      else if (c3 == 0x9C || c3 == 0x9D) dst[out++] = '"';
+      else if (c3 == 0xA6 && out + 3 < dstSize) {
+        dst[out++] = '.'; dst[out++] = '.'; dst[out++] = '.';
+      }
+    } else if ((c & 0xE0) == 0xC0 && *s) {
+      s += 1;
+    } else if ((c & 0xF0) == 0xE0 && s[0] && s[1]) {
+      s += 2;
+    } else if ((c & 0xF8) == 0xF0 && s[0] && s[1] && s[2]) {
+      s += 3;
+    }
+  }
+  dst[out] = '\0';
 }
 
 static void drawWrappedCaption(const UiSharedState& st, int w, int h) {
@@ -341,15 +409,17 @@ static void drawWrappedCaption(const UiSharedState& st, int w, int h) {
   canvas.fillRoundRect(cardX, cardY, cardW, cardH, 12, cardBg);
   canvas.drawRoundRect(cardX, cardY, cardW, cardH, 12, borderCol);
 
+  static char rawFull[540];
   static char full[540];
   bool expired = (st.captionExpireMs > 0 && (long)(millis() - st.captionExpireMs) >= 0);
   if (expired || st.caption[0] == '\0') {
-    snprintf(full, sizeof(full), "Listening...");
+    snprintf(rawFull, sizeof(rawFull), "Listening...");
   } else if (strcmp(st.speaker, "SYS") == 0) {
-    snprintf(full, sizeof(full), "%s", st.caption);
+    snprintf(rawFull, sizeof(rawFull), "%s", st.caption);
   } else {
-    snprintf(full, sizeof(full), "%s: %s", st.speaker, st.caption);
+    snprintf(rawFull, sizeof(rawFull), "%s: %s", st.speaker, st.caption);
   }
+  sanitizeCaptionUtf8(rawFull, full, sizeof(full));
 
   canvas.setTextFont(2);
   canvas.setTextSize(1);
@@ -485,96 +555,87 @@ static void drawWrappedCaption(const UiSharedState& st, int w, int h) {
 }
 
 // =============================================================================
-// ACCESSORIES: RAY-BAN WAYFARER RB2140 & YURI GAGARIN VOSTOK SK-1 HELMET
+// ACCESSORIES: RAY-BAN ORIGINAL WAYFARER RB2140 & SPACE SUIT HELMET
 // =============================================================================
-static void drawWayfarerLens(int cx, int cy, int topW, int botW, int h,
-                             bool isLeft, uint16_t frameCol, uint16_t lensCol,
-                             uint16_t glintCol, float sweep) {
-  // Trapezoidal RB2140 Wayfarer silhouette: wider angled top, tapered rounded lower rim
-  int topHalf = topW / 2;
-  int botHalf = botW / 2;
-  int topY = cy - h / 2;
-  int botY = cy + h / 2;
-  int wing = isLeft ? -5 : 5; // iconic slight outward flare at the top outer temple corner
+static void drawWayfarerOverlay(int centerX, int eyeCenterY, bool inHelmet, float t) {
+  const uint16_t colFrame = rgb565(18, 20, 24);    // Glossy jet-black acetate
+  const uint16_t colBevel = rgb565(88, 96, 110);   // Specular acetate edge highlight
+  const uint16_t colLens  = rgb565(22, 44, 34);    // Classic Ray-Ban G-15 dark green-grey
+  const uint16_t colSheen = rgb565(48, 82, 68);    // Subtle G-15 glass reflection
+  const uint16_t colSilver = rgb565(232, 238, 246); // Signature horizontal oval rivets & logo
+  const uint16_t colGlint = rgb565(152, 214, 194); // Live diagonal lens glint sweep
 
-  // Thick glossy black acetate outer frame built from polygon + rounded lower corners
-  int xTL = cx - topHalf + (isLeft ? wing : 0);
-  int xTR = cx + topHalf + (isLeft ? 0 : wing);
-  int xBL = cx - botHalf + (isLeft ? 3 : 0);
-  int xBR = cx + botHalf - (isLeft ? 0 : 3);
+  // Periodic animated glint sweep strictly clipped to G-15 lens pixels (idx 3 & 4)
+  float cycle = fmodf(t, 3.8f);
+  bool doSweep = (cycle < 0.72f);
+  int sweepPos = doSweep ? (-20 + (int)((cycle / 0.72f) * (WAYFARER_SPRITE_W + 40))) : -999;
 
-  // Outer frame (2 overlapping triangles + rounded bottom corners)
-  canvas.fillTriangle(xTL, topY, xTR, topY, xBL, botY - 5, frameCol);
-  canvas.fillTriangle(xTR, topY, xBR, botY - 5, xBL, botY - 5, frameCol);
-  canvas.fillCircle(xBL + 6, botY - 6, 7, frameCol);
-  canvas.fillCircle(xBR - 6, botY - 6, 7, frameCol);
-  canvas.fillRect(xBL + 6, botY - 12, (xBR - 6) - (xBL + 6), 13, frameCol);
+  if (!inHelmet) {
+    const int ox = centerX - (WAYFARER_SPRITE_W / 2);
+    const int oy = eyeCenterY - WAYFARER_CENTER_Y + 4;
+    const int W = canvas.width();
+    const int H = canvas.height();
+    const int rowBytes = WAYFARER_SPRITE_W / 2;
 
-  // Subtle top bevel highlight on acetate browline
-  canvas.drawLine(xTL + 2, topY + 1, xTR - 2, topY + 1, rgb565(92, 98, 108));
+    for (int y = 0; y < WAYFARER_SPRITE_H; y++) {
+      int sy = oy + y;
+      if (sy < 24 || sy >= H - 62) continue;
+      const int rowOff = y * rowBytes;
+      for (int bx = 0; bx < rowBytes; bx++) {
+        uint8_t packed = pgm_read_byte(&WAYFARER_SPRITE_4BPP[rowOff + bx]);
+        if (packed == 0) continue;
+        for (int k = 0; k < 2; k++) {
+          uint8_t px = (k == 0) ? (packed & 0x0F) : (packed >> 4);
+          if (px == 0) continue;
+          int x = bx * 2 + k;
+          int sx = ox + x;
+          if (sx < 0 || sx >= W) continue;
 
-  // Inner G-15 dark green-grey crystal lens
-  int pad = 5;
-  int lxTL = xTL + (isLeft ? pad + 2 : pad);
-  int lxTR = xTR - (isLeft ? pad : pad + 2);
-  int lxBL = xBL + pad;
-  int lxBR = xBR - pad;
-  int lTopY = topY + pad;
-  int lBotY = botY - pad;
+          uint16_t c = colFrame;
+          if (px == 2) {
+            c = colBevel;
+          } else if (px == 3 || px == 4) {
+            int diag = x - (y / 2);
+            if (doSweep && diag >= sweepPos && diag <= sweepPos + 7) {
+              c = colGlint;
+            } else {
+              c = (px == 4) ? colSheen : colLens;
+            }
+          } else if (px == 5) {
+            c = colSilver;
+          }
+          canvas.drawPixel(sx, sy, c);
+        }
+      }
+    }
+  } else {
+    // Scaled-down RB2140 (0.60x) cleanly fitting inside the clear Space Suit visor!
+    const int dstW = (WAYFARER_SPRITE_W * 60) / 100;
+    const int dstH = (WAYFARER_SPRITE_H * 60) / 100;
+    const int ox = 140 - dstW / 2;
+    const int oy = HELMET_VISOR_CY - (WAYFARER_CENTER_Y * 60) / 100 + 2;
+    const int rowBytes = WAYFARER_SPRITE_W / 2;
 
-  canvas.fillTriangle(lxTL, lTopY, lxTR, lTopY, lxBL, lBotY - 3, lensCol);
-  canvas.fillTriangle(lxTR, lTopY, lxBR, lBotY - 3, lxBL, lBotY - 3, lensCol);
-  canvas.fillCircle(lxBL + 4, lBotY - 4, 4, lensCol);
-  canvas.fillCircle(lxBR - 4, lBotY - 4, 4, lensCol);
-  canvas.fillRect(lxBL + 4, lBotY - 8, (lxBR - 4) - (lxBL + 4), 8, lensCol);
+    for (int dy = 0; dy < dstH; dy++) {
+      int sy = (dy * WAYFARER_SPRITE_H) / dstH;
+      int rowOff = sy * rowBytes;
+      for (int dx = 0; dx < dstW; dx++) {
+        int sx = (dx * WAYFARER_SPRITE_W) / dstW;
+        uint8_t packed = pgm_read_byte(&WAYFARER_SPRITE_4BPP[rowOff + (sx >> 1)]);
+        uint8_t px = (sx & 1) ? (packed >> 4) : (packed & 0x0F);
+        if (px == 0) continue;
 
-  // Subtle green-teal G-15 glass sheen
-  canvas.drawLine(lxTL + 5, lTopY + 3, lxTL + 15, lTopY + 13, rgb565(56, 92, 80));
-  canvas.drawLine(lxTL + 10, lTopY + 3, lxTL + 18, lTopY + 11, rgb565(45, 74, 65));
-
-  // Animated diagonal glint sweep
-  if (sweep >= 0.0f) {
-    int span = (lxTR - lxTL) - 14;
-    if (span > 4) {
-      int gx = lxTL + 4 + (int)(sweep * span);
-      for (int k = 0; k < 3; k++) {
-        canvas.drawLine(gx + k, lTopY + 2, gx + k + 9, lBotY - 3, glintCol);
+        uint16_t c = colFrame;
+        if (px == 2) c = colBevel;
+        else if (px == 3 || px == 4) {
+          int diag = sx - (sy / 2);
+          c = (doSweep && diag >= sweepPos && diag <= sweepPos + 8) ? colGlint
+                                                                    : ((px == 4) ? colSheen : colLens);
+        } else if (px == 5) c = colSilver;
+        canvas.drawPixel(ox + dx, oy + dy, c);
       }
     }
   }
-
-  // Signature Ray-Ban Wayfarer silver oval corner rivet!
-  int rivetX = isLeft ? (xTL + 5) : (xTR - 5);
-  canvas.fillEllipse(rivetX, topY + 5, 3, 2, rgb565(225, 232, 240));
-}
-
-static void drawWayfarerOverlay(int centerX, int eyeCenterY, int eyeSpacing, float t) {
-  uint16_t frameCol = rgb565(22, 24, 28);   // Classic glossy black acetate
-  uint16_t lensCol  = rgb565(20, 38, 30);   // Classic Ray-Ban G-15 dark green-grey
-  uint16_t glintCol = rgb565(180, 225, 215);
-
-  const int topW = 54;
-  const int botW = 42;
-  const int lensH = 36;
-  const int cy = eyeCenterY + 1;
-  const int leftCx  = centerX - eyeSpacing;
-  const int rightCx = centerX + eyeSpacing;
-
-  // Tapered chunky side temples
-  canvas.fillRect(leftCx - topW / 2 - 20, cy - lensH / 2 + 2, 18, 7, frameCol);
-  canvas.fillRect(rightCx + topW / 2 + 2, cy - lensH / 2 + 2, 18, 7, frameCol);
-
-  // Thick keyhole bridge connecting the two rims
-  int bridgeL = leftCx + topW / 2 - 4;
-  int bridgeR = rightCx - topW / 2 + 4;
-  canvas.fillRoundRect(bridgeL, cy - lensH / 2 + 1, bridgeR - bridgeL, 9, 3, frameCol);
-  canvas.drawLine(bridgeL + 2, cy - lensH / 2 + 2, bridgeR - 2, cy - lensH / 2 + 2, rgb565(92, 98, 108));
-
-  float cycle = fmodf(t, 3.6f);
-  float sweep = (cycle < 0.7f) ? (cycle / 0.7f) : -1.0f;
-
-  drawWayfarerLens(leftCx,  cy, topW, botW, lensH, true,  frameCol, lensCol, glintCol, sweep);
-  drawWayfarerLens(rightCx, cy, topW, botW, lensH, false, frameCol, lensCol, glintCol, sweep);
 }
 
 // Crisp 2-bit transparent-visor overlay generated directly from space_helmet_eg.png
@@ -1055,6 +1116,261 @@ static void drawSpongeBobFace(const UiSharedState& st, int W, int centerX, int e
   canvas.fillTriangle(centerX - 7, 165, centerX + 7, 165, centerX, 174, rgb565(220, 32, 32));
 }
 
+// 3. BMO (Adventure Time) — mint-seafoam LCD screen inside teal handheld bezel!
+static void drawBmoFace(const UiSharedState& st, int W, int centerX, int eyeCenterY,
+                        float blinkScale, float t, bool inHelmet) {
+  uint16_t shellTeal  = rgb565(66, 172, 154);  // Classic BMO turquoise body
+  uint16_t shellDark  = rgb565(38, 114, 102);  // Recessed screen bezel
+  uint16_t lcdMint    = rgb565(186, 242, 212); // Bright pale seafoam-mint LCD
+  uint16_t inkBlk     = rgb565(18, 34, 28);    // Deep retro LCD pixel ink
+  uint16_t mouthDark  = rgb565(24, 94, 68);    // BMO's signature dark-green open mouth
+  uint16_t tongueMint = rgb565(112, 218, 152); // BMO's bright green tongue
+  uint16_t toothWht   = rgb565(246, 255, 248);
+
+  if (inHelmet) {
+    canvas.fillEllipse(140, HELMET_VISOR_CY, 56, 42, lcdMint);
+    drawCuteAnimalEyes(140, HELMET_VISOR_CY - 2, 24, blinkScale, inkBlk, lcdMint, t, true);
+    return;
+  }
+
+  // Outer BMO teal housing + recessed inner mint-seafoam LCD display
+  canvas.fillRoundRect(14, 25, W - 28, 153, 14, shellTeal);
+  canvas.drawRoundRect(14, 25, W - 28, 153, 14, shellDark);
+  canvas.fillRoundRect(26, 34, W - 52, 128, 12, shellDark);
+  canvas.fillRoundRect(30, 38, W - 60, 120, 10, lcdMint);
+
+  // Subtle classic BMO bottom-strip console details (disk slot + yellow D-pad & colorful buttons)
+  canvas.fillRoundRect(42, 166, 48, 5, 2, shellDark);                // Floppy/cassette slot
+  canvas.fillCircle(104, 168, 3, rgb565(42, 112, 218));              // Little blue LED
+  canvas.fillRect(W - 96, 166, 10, 4, rgb565(248, 214, 52));         // Tiny yellow D-pad horiz
+  canvas.fillRect(W - 93, 163, 4, 10, rgb565(248, 214, 52));         // Tiny yellow D-pad vert
+  canvas.fillCircle(W - 66, 168, 4, rgb565(235, 68, 92));            // Red A button
+  canvas.fillCircle(W - 52, 168, 3, rgb565(62, 212, 116));           // Green B button
+
+  // Classic BMO expressive pixel/dot eyes (shares the full cute/earnest/pondering eye engine!)
+  const int ey = eyeCenterY - 2;
+  drawCuteAnimalEyes(centerX, ey, 38, blinkScale, inkBlk, lcdMint, t, false);
+
+  // Classic BMO smile or wide happy Adventure-Time green open speech mouth
+  const int my = ey + 26;
+  if (binarySpeechMouthOpen(st, t)) {
+    canvas.fillRoundRect(centerX - 24, my - 4, 48, 26, 11, mouthDark);
+    canvas.fillEllipse(centerX, my + 16, 16, 6, tongueMint);
+    canvas.fillRect(centerX - 18, my - 3, 36, 5, toothWht);
+    canvas.drawRoundRect(centerX - 24, my - 4, 48, 26, 11, inkBlk);
+    canvas.drawRoundRect(centerX - 23, my - 3, 46, 24, 10, inkBlk);
+  } else if (st.state == FACE_THINKING) {
+    // Little curious BMO 'o' mouth when thinking
+    canvas.drawCircle(centerX, my + 6, 7, inkBlk);
+    canvas.drawCircle(centerX, my + 6, 6, inkBlk);
+  } else {
+    // Classic happy curved BMO smile
+    canvas.drawArc(centerX, my - 10, 22, 24, 35, 145, inkBlk);
+    canvas.drawArc(centerX, my - 9,  22, 24, 35, 145, inkBlk);
+  }
+}
+
+// 4. Jake the Dog (Adventure Time) — golden-yellow coat, huge white-ringed eyes, floppy jowls!
+static void drawJakeFace(const UiSharedState& st, int W, int centerX, int eyeCenterY,
+                         float blinkScale, float t, bool inHelmet) {
+  (void)W;
+  uint16_t jakeGold  = rgb565(246, 186, 36);  // Signature Adventure Time Jake gold
+  uint16_t jakeShade = rgb565(218, 152, 22);  // Warm ear/jowl shadow
+  uint16_t inkBlk    = rgb565(24, 18, 12);
+  uint16_t white     = rgb565(255, 255, 255);
+  uint16_t mouthRed  = rgb565(142, 32, 42);
+  uint16_t tonguePnk = rgb565(242, 122, 144);
+
+  auto drawJakeEye = [&](int ex, int ey, int r) {
+    int ry = (int)((float)r * blinkScale);
+    if (ry < 2) ry = 2;
+    if (ry <= 4) {
+      canvas.drawLine(ex - r + 2, ey, ex + r - 2, ey, inkBlk);
+      canvas.drawLine(ex - r + 2, ey + 1, ex + r - 2, ey + 1, inkBlk);
+      canvas.drawLine(ex - r + 2, ey + 2, ex + r - 2, ey + 2, inkBlk);
+    } else {
+      // Jake's iconic thick black outer eye + bright white inner crescent!
+      canvas.fillEllipse(ex, ey, r, ry, inkBlk);
+      int px = ex + (int)(anim.lookX * 0.22f);
+      int py = ey + (int)(anim.lookY * 0.16f);
+      int wr = (r * 7) / 10;
+      int wry = (ry * 7) / 10;
+      if (wry < 2) wry = 2;
+      canvas.fillEllipse(px - 2, py - 1, wr, wry, white);
+      // Inner black pupil crescent that creates Jake's signature cartoon eye look
+      int ir = (r * 46) / 100;
+      int iry = (ry * 46) / 100;
+      if (iry < 2) iry = 2;
+      canvas.fillEllipse(px + 2, py + 1, ir, iry, inkBlk);
+      canvas.fillCircle(px - wr / 2, py - wry / 2 + 1, 2, white);
+    }
+  };
+
+  if (inHelmet) {
+    canvas.fillEllipse(140, HELMET_VISOR_CY, 56, 42, jakeGold);
+    drawJakeEye(140 - 22, HELMET_VISOR_CY - 2, 17);
+    drawJakeEye(140 + 22, HELMET_VISOR_CY - 2, 17);
+    return;
+  }
+
+  const int bodyHalfW = 78;
+  const int domeCy = 98;
+
+  // Floppy rounded Jake dog ears drooping softly on left & right sides
+  for (int side = -1; side <= 1; side += 2) {
+    int ex = centerX + side * (bodyHalfW + 8);
+    canvas.fillRoundRect(ex - 16, 84, 32, 58, 14, inkBlk);
+    canvas.fillRoundRect(ex - 14, 86, 28, 54, 12, jakeShade);
+    canvas.fillRoundRect(ex - 12, 86, 24, 50, 11, jakeGold);
+  }
+
+  // Seamless dome head + body extending straight down to top of text box (y = 178)
+  canvas.fillEllipse(centerX, domeCy, bodyHalfW + 2, 56, inkBlk);
+  canvas.fillRect(centerX - bodyHalfW - 2, domeCy, (bodyHalfW + 2) * 2, 178 - domeCy, inkBlk);
+  canvas.fillEllipse(centerX, domeCy, bodyHalfW, 54, jakeGold);
+  canvas.fillRect(centerX - bodyHalfW, domeCy, bodyHalfW * 2, 178 - domeCy, jakeGold);
+
+  // Huge signature Jake eyes
+  const int ey = eyeCenterY - 2;
+  drawJakeEye(centerX - 34, ey, 22);
+  drawJakeEye(centerX + 34, ey, 22);
+
+  // Open speech mouth tucked under his floppy jowls when talking
+  int snoutY = ey + 24;
+  bool mouthOpen = binarySpeechMouthOpen(st, t);
+  int jowlLift = mouthOpen ? -3 : 0;
+  if (mouthOpen) {
+    canvas.fillEllipse(centerX, snoutY + 22, 22, 14, mouthRed);
+    canvas.fillEllipse(centerX, snoutY + 29, 13, 6, tonguePnk);
+    canvas.drawEllipse(centerX, snoutY + 22, 22, 14, inkBlk);
+  } else {
+    // Relaxed chill smile peeking under jowl arch
+    canvas.drawArc(centerX, snoutY + 14, 14, 16, 28, 152, inkBlk);
+    canvas.drawArc(centerX, snoutY + 15, 14, 16, 28, 152, inkBlk);
+  }
+
+  // Jake's iconic drooping horseshoe jowl snout framing the nose!
+  int jy = snoutY + jowlLift;
+  // Left & right drooping jowl lobes (black outline + gold fill)
+  canvas.fillRoundRect(centerX - 42, jy - 8, 84, 24, 12, inkBlk);
+  canvas.fillRoundRect(centerX - 42, jy + 2, 24, 28, 11, inkBlk);
+  canvas.fillRoundRect(centerX + 18, jy + 2, 24, 28, 11, inkBlk);
+
+  canvas.fillRoundRect(centerX - 40, jy - 6, 80, 20, 10, jakeGold);
+  canvas.fillRoundRect(centerX - 40, jy + 2, 20, 26, 9,  jakeGold);
+  canvas.fillRoundRect(centerX + 20, jy + 2, 20, 26, 9,  jakeGold);
+  // Crisp inner bottom arch of the jowl flap
+  canvas.drawLine(centerX - 20, jy + 14, centerX + 20, jy + 14, inkBlk);
+  canvas.drawLine(centerX - 20, jy + 15, centerX + 20, jy + 15, inkBlk);
+
+  // Plump glossy black Jake dog nose right in the center of the jowl arch
+  canvas.fillEllipse(centerX, jy + 2, 13, 8, inkBlk);
+  canvas.fillEllipse(centerX - 4, jy, 4, 2, rgb565(145, 138, 130));
+}
+
+// 5. Chill Capybara — warm toasted-brown body to y=178, serene zen eyes + tangerine on head!
+static void drawCapybaraFace(const UiSharedState& st, int W, int centerX, int eyeCenterY,
+                             float blinkScale, float t, bool inHelmet) {
+  (void)W;
+  uint16_t furMain   = rgb565(174, 134, 94);  // Warm sandy-chestnut capybara coat
+  uint16_t furSnout  = rgb565(138, 98, 66);   // Deeper toasted-brown blocky muzzle
+  uint16_t earInner  = rgb565(122, 82, 54);
+  uint16_t inkBlk    = rgb565(32, 22, 16);
+  uint16_t blushCol  = rgb565(228, 144, 132);
+  uint16_t yuzuOrg   = rgb565(250, 148, 22);  // Classic Japanese hot-spring tangerine!
+  uint16_t yuzuHi    = rgb565(255, 206, 92);
+  uint16_t leafGrn   = rgb565(64, 192, 78);
+
+  auto drawCapyEyes = [&](int cx, int cy, int sp, bool helmetMode) {
+    if (anim.altEyeStyle != 0) {
+      // Occasionally breaks out of zen into earnest / shiny / ^ ^ / pondering for comedy!
+      drawCuteAnimalEyes(cx, cy, sp, blinkScale, inkBlk, furMain, t, helmetMode);
+      return;
+    }
+    // Default Capybara signature: permanently unbothered half-lidded zen chill eyes!
+    int wEye = helmetMode ? 12 : 16;
+    for (int side = -1; side <= 1; side += 2) {
+      int ex = cx + side * sp;
+      if (blinkScale < 0.25f) {
+        canvas.drawLine(ex - wEye, cy + 1, ex + wEye, cy + 1, inkBlk);
+        canvas.drawLine(ex - wEye, cy + 2, ex + wEye, cy + 2, inkBlk);
+      } else {
+        // Calm horizontal heavy-lid line + tiny relaxed pupil tucked right underneath
+        canvas.fillRect(ex - wEye, cy - 2, wEye * 2, 3, inkBlk);
+        canvas.fillEllipse(ex + (int)(anim.lookX * 0.14f), cy + 2, 5, 3, inkBlk);
+        canvas.fillRect(ex - wEye, cy - 6, wEye * 2, 4, furMain);
+        canvas.fillRect(ex - wEye, cy - 2, wEye * 2, 3, inkBlk);
+      }
+    }
+  };
+
+  if (inHelmet) {
+    canvas.fillEllipse(140, HELMET_VISOR_CY, 56, 42, furMain);
+    drawCapyEyes(140, HELMET_VISOR_CY - 2, 24, true);
+    return;
+  }
+
+  const int bodyHalfW = 82;
+  const int crownY = 66;
+
+  // Small, cute rounded capybara ears tucked neatly on top corners
+  for (int side = -1; side <= 1; side += 2) {
+    int ex = centerX + side * 58;
+    int ey = crownY + 8;
+    canvas.fillEllipse(ex, ey, 14, 11, inkBlk);
+    canvas.fillEllipse(ex, ey, 12, 9, furMain);
+    canvas.fillEllipse(ex, ey + 1, 7, 5, earInner);
+  }
+
+  // Iconic slightly flat-topped rectangular-dome capybara head + body extending to y = 178!
+  canvas.fillRoundRect(centerX - bodyHalfW - 2, crownY - 2, (bodyHalfW + 2) * 2, 178 - crownY + 2, 34, inkBlk);
+  canvas.fillRect(centerX - bodyHalfW - 2, crownY + 34, (bodyHalfW + 2) * 2, 178 - (crownY + 34), inkBlk);
+  canvas.fillRoundRect(centerX - bodyHalfW, crownY, bodyHalfW * 2, 178 - crownY, 32, furMain);
+  canvas.fillRect(centerX - bodyHalfW, crownY + 32, bodyHalfW * 2, 178 - (crownY + 32), furMain);
+
+  // Signature orange yuzu / tangerine balanced serenely right on top of capybara's head!
+  const int ty = crownY - 12;
+  canvas.fillEllipse(centerX, ty, 19, 14, inkBlk);
+  canvas.fillEllipse(centerX, ty, 17, 12, yuzuOrg);
+  canvas.fillEllipse(centerX - 5, ty - 4, 5, 3, yuzuHi);
+  canvas.fillRect(centerX - 1, ty - 17, 3, 6, rgb565(92, 62, 34));
+  canvas.fillEllipse(centerX + 8, ty - 15, 7, 3, leafGrn);
+  canvas.drawEllipse(centerX + 8, ty - 15, 7, 3, rgb565(34, 118, 44));
+
+  // Unbothered zen eyes + gentle cheek blush
+  const int ey = eyeCenterY + 6;
+  drawCapyEyes(centerX, ey, 38, false);
+  canvas.fillEllipse(centerX - 56, ey + 15, 9, 5, blushCol);
+  canvas.fillEllipse(centerX + 56, ey + 15, 9, 5, blushCol);
+
+  // Broad, adorably blocky capybara muzzle
+  int muzY = ey + 28;
+  canvas.fillRoundRect(centerX - 38, muzY - 18, 76, 40, 16, furSnout);
+  canvas.drawRoundRect(centerX - 38, muzY - 18, 76, 40, 16, rgb565(98, 66, 42));
+
+  // Angled cute capybara nostril slits
+  for (int side = -1; side <= 1; side += 2) {
+    int nx = centerX + side * 16;
+    canvas.drawLine(nx - side * 4, muzY - 8, nx + side * 4, muzY - 4, inkBlk);
+    canvas.drawLine(nx - side * 4, muzY - 7, nx + side * 4, muzY - 3, inkBlk);
+    canvas.drawLine(nx - side * 4, muzY - 6, nx + side * 4, muzY - 2, inkBlk);
+  }
+
+  // Calm Y-snout mouth when idle, cute open oval mouth when speaking
+  if (binarySpeechMouthOpen(st, t)) {
+    canvas.fillEllipse(centerX, muzY + 10, 11, 8, rgb565(138, 42, 52));
+    canvas.fillEllipse(centerX, muzY + 14, 7, 3, rgb565(232, 118, 134));
+    canvas.drawEllipse(centerX, muzY + 10, 11, 8, inkBlk);
+  } else {
+    canvas.drawLine(centerX, muzY - 1, centerX, muzY + 8, inkBlk);
+    canvas.drawLine(centerX + 1, muzY - 1, centerX + 1, muzY + 8, inkBlk);
+    canvas.drawLine(centerX, muzY + 8, centerX - 11, muzY + 14, inkBlk);
+    canvas.drawLine(centerX, muzY + 8, centerX + 11, muzY + 14, inkBlk);
+    canvas.drawLine(centerX, muzY + 9, centerX - 11, muzY + 15, inkBlk);
+    canvas.drawLine(centerX, muzY + 9, centerX + 11, muzY + 15, inkBlk);
+  }
+}
+
 // =============================================================================
 // SCREEN 1: ANIMATED FACE VIEW
 // =============================================================================
@@ -1185,13 +1501,30 @@ static void drawFaceFrame(const UiSharedState& st, unsigned long nowMs) {
       eyeSpacing = inHelmet ? 19 : 28;
       drawSpongeBobFace(st, W, centerX, eyeCenterY, blinkScale, t, inHelmet);
       break;
+    case PROFILE_BMO:
+      eyeSpacing = inHelmet ? 24 : 38;
+      drawBmoFace(st, W, centerX, eyeCenterY, blinkScale, t, inHelmet);
+      break;
+    case PROFILE_JAKE:
+      eyeSpacing = inHelmet ? 22 : 34;
+      drawJakeFace(st, W, centerX, eyeCenterY, blinkScale, t, inHelmet);
+      break;
+    case PROFILE_CAPYBARA:
+      eyeSpacing = inHelmet ? 24 : 38;
+      drawCapybaraFace(st, W, centerX, eyeCenterY, blinkScale, t, inHelmet);
+      break;
     case PROFILE_TARS:
     default: {
       if (inHelmet) {
         canvas.fillEllipse(140, HELMET_VISOR_CY, 56, 42, rgb565(8, 16, 28));
       }
+      bool inShades = (st.gearMask & GEAR_SUNGLASSES) != 0;
       int ew = (int)(inHelmet ? (anim.eyeW * 0.62f) : anim.eyeW);
       int eh = (int)((inHelmet ? (anim.eyeH * 0.66f) : anim.eyeH) * blinkScale);
+      if (inShades && !inHelmet) {
+        if (ew > 42) ew = 42;
+        if (eh > 36) eh = 36;
+      }
       if (eh < 5) eh = 5;
       int rad = (eh < 24) ? (eh / 2) : (inHelmet ? 11 : 16);
       int leftX  = centerX - eyeSpacing - ew / 2;
@@ -1263,7 +1596,11 @@ static void drawFaceFrame(const UiSharedState& st, unsigned long nowMs) {
   }
 
   if (st.gearMask & GEAR_SUNGLASSES) {
-    drawWayfarerOverlay(centerX, eyeCenterY, eyeSpacing, t);
+    int shadesY = eyeCenterY;
+    if (!inHelmet && (st.profile == PROFILE_CAT || st.profile == PROFILE_BEAVER || st.profile == PROFILE_CAPYBARA)) {
+      shadesY += 7; // Sit cleanly over lower-set animal eyes
+    }
+    drawWayfarerOverlay(centerX, shadesY, inHelmet, t);
   }
   if (inHelmet) {
     drawSpaceHelmetOverlay(W);
@@ -1305,11 +1642,8 @@ static void drawInfoScreen(const UiSharedState& st) {
   canvas.drawString(timeStr, W - 46, 7);
   drawWifiBars(W - 41, 8, anim.cachedRssi);
 
-  // 3-Segment Pipeline Cards (y = 28..112): STT, LLM, TTS
+  // 3-Segment Pipeline Cards (y = 26..160): Large, high-legibility TextFont(2) readouts
   const UsageTelemetry& u = st.usage;
-  canvas.setTextFont(1); // crisp 6x8 telemetry font so every field fits legibly!
-  canvas.setTextSize(1);
-  canvas.setTextDatum(top_left);
 
   char dgRemStr[16];
   if (u.dgBalanceKnown && u.dgBalanceUsd >= 0.0f) {
@@ -1328,75 +1662,109 @@ static void drawInfoScreen(const UiSharedState& st) {
     snprintf(llmRemStr, sizeof(llmRemStr), "--");
   }
 
-  char lineA[64], lineB[64];
+  char leftTop[40], leftBot[40], rightBot[24];
 
-  // Row 1: STT
   const int rX = 12;
   const int rW = W - 24;
-  const int rH = 26;
-  int y = 27;
-  canvas.fillRoundRect(rX, y, rW, rH, 5, cardBg);
-  canvas.fillRect(rX, y + 3, 3, rH - 6, sttCol);
-  snprintf(lineA, sizeof(lineA), "STT: %s %s | Rem:%s", u.sttProvider, u.sttModel, dgRemStr);
-  snprintf(lineB, sizeof(lineB), "     %s | Use:%.0fs($%.4f) | %.0fs/m",
-           u.sttCostUnit, u.sttAudioSec, u.sttSessionUsd, u.sttRatePerMin);
-  canvas.setTextColor(sttCol, cardBg);
-  canvas.drawString(lineA, rX + 6, y + 4);
-  canvas.setTextColor(rgb565(190, 212, 232), cardBg);
-  canvas.drawString(lineB, rX + 6, y + 15);
+  const int rH = 42;
+  int y = 26;
+  bool dgAlert = u.creditAlertActive && (strncmp(u.creditAlertBadge, "DG", 2) == 0 || strstr(u.creditAlertBadge, "DG") != nullptr);
+  bool groqAlert = u.creditAlertActive && (strstr(u.creditAlertBadge, "GROQ") != nullptr);
+  uint16_t alertBorder = rgb565(255, 70, 70);
+  uint16_t valWhite    = rgb565(235, 245, 255);
+  uint16_t subCol      = rgb565(175, 200, 224);
+
+  canvas.setTextFont(2); // 16 px crisp proportional font for easy at-a-glance reading
+  canvas.setTextSize(1);
+
+  // Row 1: STT
+  canvas.fillRoundRect(rX, y, rW, rH, 6, cardBg);
+  if (dgAlert) canvas.drawRoundRect(rX, y, rW, rH, 6, alertBorder);
+  canvas.fillRect(rX, y + 4, 4, rH - 8, dgAlert ? alertBorder : sttCol);
+  snprintf(leftTop, sizeof(leftTop), "STT %s", u.sttModel);
+  snprintf(leftBot, sizeof(leftBot), "%.0fs  $%.4f", u.sttAudioSec, u.sttSessionUsd);
+  snprintf(rightBot, sizeof(rightBot), "%s", u.sttCostUnit);
+  canvas.setTextDatum(top_left);
+  canvas.setTextColor(dgAlert ? alertBorder : sttCol, cardBg);
+  canvas.drawString(leftTop, rX + 8, y + 3);
+  canvas.setTextColor(subCol, cardBg);
+  canvas.drawString(leftBot, rX + 8, y + 22);
+  canvas.setTextDatum(top_right);
+  canvas.setTextColor(dgAlert ? alertBorder : valWhite, cardBg);
+  canvas.drawString(dgRemStr, rX + rW - 6, y + 3);
+  canvas.setTextColor(rgb565(125, 154, 182), cardBg);
+  canvas.drawString(rightBot, rX + rW - 6, y + 22);
 
   // Row 2: LLM
-  y += rH + 3;
-  canvas.fillRoundRect(rX, y, rW, rH, 5, cardBg);
-  canvas.fillRect(rX, y + 3, 3, rH - 6, llmCol);
-  snprintf(lineA, sizeof(lineA), "LLM: %s %s | Rem:%s", u.llmProvider, u.llmModel, llmRemStr);
-  snprintf(lineB, sizeof(lineB), "     %s | Use:%ut($%.4f) | %.0ft/m",
-           u.llmCostUnit, (unsigned int)u.llmSessionTok, u.llmSessionUsd, u.llmTokPerMin);
-  canvas.setTextColor(llmCol, cardBg);
-  canvas.drawString(lineA, rX + 6, y + 4);
-  canvas.setTextColor(rgb565(190, 212, 232), cardBg);
-  canvas.drawString(lineB, rX + 6, y + 15);
+  y += rH + 4;
+  canvas.fillRoundRect(rX, y, rW, rH, 6, cardBg);
+  if (groqAlert) canvas.drawRoundRect(rX, y, rW, rH, 6, alertBorder);
+  canvas.fillRect(rX, y + 4, 4, rH - 8, groqAlert ? alertBorder : llmCol);
+  snprintf(leftTop, sizeof(leftTop), "LLM %s", u.llmModel);
+  snprintf(leftBot, sizeof(leftBot), "%ut  $%.4f", (unsigned int)u.llmSessionTok, u.llmSessionUsd);
+  snprintf(rightBot, sizeof(rightBot), "%.0ft/m", u.llmTokPerMin);
+  canvas.setTextDatum(top_left);
+  canvas.setTextColor(groqAlert ? alertBorder : llmCol, cardBg);
+  canvas.drawString(leftTop, rX + 8, y + 3);
+  canvas.setTextColor(subCol, cardBg);
+  canvas.drawString(leftBot, rX + 8, y + 22);
+  canvas.setTextDatum(top_right);
+  canvas.setTextColor(groqAlert ? alertBorder : valWhite, cardBg);
+  canvas.drawString(llmRemStr, rX + rW - 6, y + 3);
+  canvas.setTextColor(rgb565(125, 154, 182), cardBg);
+  canvas.drawString(rightBot, rX + rW - 6, y + 22);
 
   // Row 3: TTS
-  y += rH + 3;
-  canvas.fillRoundRect(rX, y, rW, rH, 5, cardBg);
-  canvas.fillRect(rX, y + 3, 3, rH - 6, ttsCol);
-  snprintf(lineA, sizeof(lineA), "TTS: %s %s | Rem:%s", u.ttsProvider, u.ttsModel, dgRemStr);
-  snprintf(lineB, sizeof(lineB), "     %s | Use:%uc($%.4f) | %.0fc/m",
-           u.ttsCostUnit, (unsigned int)u.ttsSessionChars, u.ttsSessionUsd, u.ttsCharsPerMin);
-  canvas.setTextColor(ttsCol, cardBg);
-  canvas.drawString(lineA, rX + 6, y + 4);
-  canvas.setTextColor(rgb565(190, 212, 232), cardBg);
-  canvas.drawString(lineB, rX + 6, y + 15);
+  y += rH + 4;
+  canvas.fillRoundRect(rX, y, rW, rH, 6, cardBg);
+  if (dgAlert) canvas.drawRoundRect(rX, y, rW, rH, 6, alertBorder);
+  canvas.fillRect(rX, y + 4, 4, rH - 8, dgAlert ? alertBorder : ttsCol);
+  snprintf(leftTop, sizeof(leftTop), "TTS %s", u.ttsModel);
+  snprintf(leftBot, sizeof(leftBot), "%uc  $%.4f", (unsigned int)u.ttsSessionChars, u.ttsSessionUsd);
+  snprintf(rightBot, sizeof(rightBot), "%s", u.ttsCostUnit);
+  canvas.setTextDatum(top_left);
+  canvas.setTextColor(dgAlert ? alertBorder : ttsCol, cardBg);
+  canvas.drawString(leftTop, rX + 8, y + 3);
+  canvas.setTextColor(subCol, cardBg);
+  canvas.drawString(leftBot, rX + 8, y + 22);
+  canvas.setTextDatum(top_right);
+  canvas.setTextColor(dgAlert ? alertBorder : valWhite, cardBg);
+  canvas.drawString(dgRemStr, rX + rW - 6, y + 3);
+  canvas.setTextColor(rgb565(125, 154, 182), cardBg);
+  canvas.drawString(rightBot, rX + rW - 6, y + 22);
 
-  // Lower Panel: Cell-Phone-Style Stacked Spend-Over-Time Plot (y = 115..228)
+  // Lower Panel: Compact Stacked Spend-Over-Time Bar Chart (y = 165..229)
   const int pX = 14;
-  const int pY = 116;
+  const int pY = 165;
   const int pW = W - 28;
-  const int pH = H - pY - 12;
+  const int pH = H - pY - 11;
   canvas.fillRoundRect(pX, pY, pW, pH, 8, cardBg);
   canvas.drawRoundRect(pX, pY, pW, pH, 8, gridC);
 
+  canvas.setTextFont(1);
+  canvas.setTextSize(1);
+  canvas.setTextDatum(top_left);
+
   float totalSessUsd = u.sttSessionUsd + u.llmSessionUsd + u.ttsSessionUsd;
-  char titleBuf[44];
-  snprintf(titleBuf, sizeof(titleBuf), "SPEND / MIN (24m)  Tot:$%.4f", totalSessUsd);
+  char titleBuf[36];
+  snprintf(titleBuf, sizeof(titleBuf), "24m SPEND  Tot:$%.4f", totalSessUsd);
   canvas.setTextColor(rgb565(205, 224, 242), cardBg);
-  canvas.drawString(titleBuf, pX + 8, pY + 5);
+  canvas.drawString(titleBuf, pX + 7, pY + 4);
 
-  // Legend dots
-  const int legY = pY + 17;
-  canvas.fillRect(pX + 8,  legY, 6, 6, sttCol);
-  canvas.setTextColor(sttCol, cardBg); canvas.drawString("STT", pX + 17, legY - 1);
-  canvas.fillRect(pX + 46, legY, 6, 6, llmCol);
-  canvas.setTextColor(llmCol, cardBg); canvas.drawString("LLM", pX + 55, legY - 1);
-  canvas.fillRect(pX + 84, legY, 6, 6, ttsCol);
-  canvas.setTextColor(ttsCol, cardBg); canvas.drawString("TTS", pX + 93, legY - 1);
+  // Compact inline legend on the right side of the chart header
+  const int legY = pY + 5;
+  canvas.fillRect(pX + pW - 86, legY, 5, 5, sttCol);
+  canvas.setTextColor(sttCol, cardBg); canvas.drawString("STT", pX + pW - 79, legY - 1);
+  canvas.fillRect(pX + pW - 56, legY, 5, 5, llmCol);
+  canvas.setTextColor(llmCol, cardBg); canvas.drawString("LLM", pX + pW - 49, legY - 1);
+  canvas.fillRect(pX + pW - 26, legY, 5, 5, ttsCol);
+  canvas.setTextColor(ttsCol, cardBg); canvas.drawString("TTS", pX + pW - 19, legY - 1);
 
-  // Plot area inside card
+  // Plot area inside compact card
   const int gX = pX + 34;
-  const int gY = pY + 27;
-  const int gW = pW - 44;
-  const int gH = pH - 42;
+  const int gY = pY + 16;
+  const int gW = pW - 42;
+  const int gH = pH - 29;
 
   // Find peak bucket total (in micro-dollars; minimum scale 100 micro-USD = 0.01 cents)
   float maxBucket = 100.0f;

@@ -87,6 +87,13 @@ static void registerWifiNetworks() {
 #define SLEEP_TIMEOUT_MS       (2UL * 60UL * 1000UL) // 2 minutes of inactivity -> sleep mode
 #define WAKE_BUTTON_PIN        0      // XIAO ESP32-S3 onboard B (BOOT) button, active LOW
 
+// Critical API Credit / Quota Alert Thresholds
+#define DEEPGRAM_LOW_CREDIT_USD        2.50f  // Warn when Deepgram USD balance <= $2.50 (when billing:read available)
+#define GROQ_LOW_REQ_THRESH            50     // Warn when Groq remaining daily requests <= 50
+#define GROQ_LOW_TOK_THRESH            1000   // Warn when Groq remaining tokens/min <= 1000
+#define DG_WSS_REJECT_ALERT_COUNT      4      // Consecutive WSS disconnects while Wi-Fi is up -> likely out of credits
+#define CREDIT_ALERT_CHIME_COOLDOWN_MS (5UL * 60UL * 1000UL) // Rate-limit audio alerts to once per 5 min
+
 // =============================================================================
 // STATE MACHINE & GLOBAL INSTANCES
 // =============================================================================
@@ -103,7 +110,13 @@ volatile bool isSpeaking = false;
 unsigned long lastActivityMs = 0;
 volatile bool pendingSleep = false;
 int requestedScreensaver = -1; // -1 = random, 0..6 = specific saver
+enum RadioStation {
+  RADIO_U80S = 0,
+  RADIO_BOSSA = 1,
+  RADIO_LOUNGE = 2
+};
 volatile bool pendingRadio = false;
+RadioStation pendingRadioStation = RADIO_U80S;
 
 // Invariant 4 Rule 2: Single shared global WiFiClientSecure instance for sequential HTTPS
 // (Deepgram WSS stays warm while internal heap >= 120 KB; closed automatically if low)
@@ -313,6 +326,7 @@ struct DeepgramConfig {
   bool smart_format = true;
   bool punctuate = true;
   const char* model = "nova-3";
+  const char* language = "multi"; // Real-time English + Spanish code-switching
   int endpointing = 400;
   int utterance_end_ms = 1000;
 };
@@ -328,6 +342,7 @@ String buildDeepgramURL() {
   url += "&smart_format=" + String(dg.smart_format ? "true" : "false");
   url += "&punctuate=" + String(dg.punctuate ? "true" : "false");
   url += "&model=" + String(dg.model);
+  url += "&language=" + String(dg.language);
   url += "&endpointing=" + String(dg.endpointing);
   url += "&utterance_end_ms=" + String(dg.utterance_end_ms);
   return url;
@@ -343,6 +358,7 @@ String buildStartRequest() {
   json += "\"smart_format\":" + String(dg.smart_format ? "true" : "false") + ",";
   json += "\"punctuate\":" + String(dg.punctuate ? "true" : "false") + ",";
   json += "\"model\":\"" + String(dg.model) + "\",";
+  json += "\"language\":\"" + String(dg.language) + "\",";
   json += "\"endpointing\":" + String(dg.endpointing) + ",";
   json += "\"utterance_end_ms\":" + String(dg.utterance_end_ms);
   json += "}";
@@ -384,12 +400,54 @@ const char* SYSTEM_PROMPT =
   "[SFX:chime_soft] (warm gentle marimba-bell chime), [SFX:chime_alert] (bridge-console alert chime), "
   "or user MP3 clips [SFX:clip1], [SFX:clip2], [SFX:clip3], [SFX:clip4]. "
   "You can also control your onscreen face, accessories, radio, and screen mode with bracket tags: "
-  "[FACE:tars], [FACE:cat], [FACE:bear], [FACE:beaver], [FACE:spongebob], "
+  "[FACE:tars], [FACE:cat], [FACE:bear], [FACE:beaver], [FACE:spongebob], [FACE:bmo], [FACE:jake], [FACE:capybara], "
   "[GEAR:helmet] (space suit/helmet), [GEAR:no_helmet], [GEAR:shades], [GEAR:no_shades], [GEAR:clear], "
   "[RADIO:u80s] (stream SomaFM Underground 80s radio), "
+  "[RADIO:bossa] (stream SomaFM Bossa Beyond bossa nova radio), "
+  "[RADIO:lounge] (stream SomaFM Illinois Street Lounge cheesy elevator/department-store/SpongeBob lounge music), "
   "[SCREEN:info] (token/usage stats screen), [SCREEN:face] (normal chat face screen), "
+  "[LANG:es] (switch TTS voice to Spanish), [LANG:en] (switch TTS voice to English), "
   "or [SLEEP:now] (enter screensaver sleep mode when asked to sleep or show a screensaver). "
   "Only include tags when requested or when they fit a dry joke.";
+
+// =============================================================================
+// BILINGUAL LANGUAGE STATE (ENGLISH <-> SPANISH AUTO-DETECT & VOICE TOGGLE)
+// =============================================================================
+enum BotLanguage {
+  LANG_EN = 0,
+  LANG_ES = 1
+};
+
+static BotLanguage activeLang = LANG_EN;
+static FaceProfile activeFaceProfile = PROFILE_TARS;
+static const char* TTS_VOICE_EN      = "aura-2-orion-en";
+static const char* TTS_VOICE_ES      = "aura-2-javier-es";   // Masculine Mexican Spanish (supports EN/ES code-switching)
+static const char* TTS_VOICE_BMO_EN  = "aura-2-amalthea-en"; // Warm cheerful Filipino-accented English female for BMO!
+static const char* TTS_VOICE_BMO_ES  = "aura-2-celeste-es";  // Soft Spanish female voice when chatting with BMO in Spanish
+static const char* TTS_VOICE_JAKE_EN = "aura-2-zeus-en";     // Deep husky American male voice for Jake the Dog!
+static const char* TTS_VOICE_JAKE_ES = "aura-2-sirio-es";    // Deep masculine Mexican Spanish voice for Jake in Spanish
+static int utteranceEsHits = 0;
+static int utteranceEnHits = 0;
+
+static const char* getActiveTtsVoice() {
+  if (activeFaceProfile == PROFILE_BMO) {
+    return (activeLang == LANG_ES) ? TTS_VOICE_BMO_ES : TTS_VOICE_BMO_EN;
+  }
+  if (activeFaceProfile == PROFILE_JAKE) {
+    return (activeLang == LANG_ES) ? TTS_VOICE_JAKE_ES : TTS_VOICE_JAKE_EN;
+  }
+  return (activeLang == LANG_ES) ? TTS_VOICE_ES : TTS_VOICE_EN;
+}
+
+static const char* getActiveTtsDisplay() {
+  if (activeFaceProfile == PROFILE_BMO) {
+    return (activeLang == LANG_ES) ? "aura-2-celeste" : "aura-2-amalthea";
+  }
+  if (activeFaceProfile == PROFILE_JAKE) {
+    return (activeLang == LANG_ES) ? "aura-2-sirio" : "aura-2-zeus";
+  }
+  return (activeLang == LANG_ES) ? "aura-2-javier" : "aura-2-orion";
+}
 
 void addToHistory(const String& role, const String& content) {
   if (historyCount < MAX_HISTORY) {
@@ -574,7 +632,7 @@ static void ttsPlaybackTask(void* param) {
   (void)param;
   uint8_t carryByte = 0;
   bool hasCarry = false;
-  const float amplification = 1.5f; // +6.6 dB over 0.7x, clean headroom with softLimitSample()
+  const float amplification = 2.8f; // Louder speech with softLimitSample() peak protection
   size_t totalWritten = 0;
   unsigned long playStartMs = 0;
   bool started = false;
@@ -759,6 +817,9 @@ public:
   int peek() override { return -1; }
 };
 
+static void triggerCreditAlert(const char* badge, const char* captionMsg, bool requestAudio,
+                               const char* spokenWarning = nullptr);
+
 void playTTS(const String& text) {
   if (text.length() == 0) return;
 
@@ -778,15 +839,17 @@ void playTTS(const String& text) {
   }
 
   unsigned long ttsStart = millis();
-  Serial.printf("[TTS] Streaming Deepgram Aura-2 (aura-2-orion-en) | Internal Heap: %u bytes\n",
-                heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+  const char* ttsModel = getActiveTtsVoice();
+  String ttsUrl = String("https://api.deepgram.com/v1/speak?model=") + ttsModel +
+                  "&encoding=linear16&sample_rate=16000&container=wav";
+  Serial.printf("[TTS] Streaming Deepgram Aura-2 (%s) | Internal Heap: %u bytes\n",
+                ttsModel, heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 
   tlsClient.stop();
   tlsClient.setInsecure();
 
   HTTPClient http;
-  http.begin(tlsClient,
-             "https://api.deepgram.com/v1/speak?model=aura-2-orion-en&encoding=linear16&sample_rate=16000&container=wav");
+  http.begin(tlsClient, ttsUrl);
   http.addHeader("Authorization", "Token " + String(DEEPGRAM_API_KEY));
   http.addHeader("Content-Type", "application/json");
   http.setTimeout(15000);
@@ -855,6 +918,11 @@ void playTTS(const String& text) {
     if (errBody.length() > 0) {
       Serial.println(errBody);
     }
+    if (httpCode == 402 || httpCode == 401 || httpCode == 403) {
+      char msg[80];
+      snprintf(msg, sizeof(msg), "Deepgram TTS rejected (HTTP %d) - check credits!", httpCode);
+      triggerCreditAlert("DG CREDITS!", msg, true);
+    }
     http.end();
     tlsClient.stop();
     i2s_zero_dma_buffer(I2S_SPEAKER_PORT);
@@ -891,8 +959,8 @@ void playTTS(const String& text) {
 // USAGE TELEMETRY, PRICING & DEEPGRAM CREDIT FETCHING
 // =============================================================================
 static const char* STT_PROVIDER_NAME  = "Deepgram";
-static const char* STT_MODEL_DISPLAY  = "nova-3";
-static const float STT_USD_PER_MIN    = 0.0048f; // Deepgram Nova-3 Pay-As-You-Go
+static const char* STT_MODEL_DISPLAY  = "nova-3-multi";
+static const float STT_USD_PER_MIN    = 0.0052f; // Deepgram Nova-3 Multilingual Pay-As-You-Go
 
 static const char* LLM_PROVIDER_NAME  = "Groq";
 static const char* LLM_MODEL_ID       = "openai/gpt-oss-20b";
@@ -907,6 +975,125 @@ static const float TTS_USD_PER_1K_CHR = 0.030f;  // Deepgram Aura-2 Pay-As-You-G
 static UsageTelemetry usageStats;
 static unsigned long sessionStartMs = 0;
 static unsigned long lastUsageMinute = 0;
+static int dgConsecDisconnects = 0;
+static volatile bool pendingAlertChime = false;
+static String pendingAlertSpeech = "";
+static unsigned long lastAlertChimeMs = 0;
+
+static void triggerCreditAlert(const char* badge, const char* captionMsg, bool requestAudio,
+                               const char* spokenWarning) {
+  usageStats.creditAlertActive = true;
+  if (badge) {
+    strncpy(usageStats.creditAlertBadge, badge, sizeof(usageStats.creditAlertBadge) - 1);
+    usageStats.creditAlertBadge[sizeof(usageStats.creditAlertBadge) - 1] = '\0';
+  }
+  displayFaceUpdateUsage(usageStats);
+  if (captionMsg && captionMsg[0]) {
+    displayFaceSetCaption("ALERT", captionMsg);
+    Serial.printf("[CREDIT ALERT] %s | %s\n", badge ? badge : "", captionMsg);
+  }
+  if (requestAudio) {
+    unsigned long nowMs = millis();
+    if (lastAlertChimeMs == 0 || (nowMs - lastAlertChimeMs) >= CREDIT_ALERT_CHIME_COOLDOWN_MS) {
+      pendingAlertChime = true;
+      pendingAlertSpeech = (spokenWarning && spokenWarning[0]) ? String(spokenWarning) : "";
+      lastAlertChimeMs = nowMs;
+    }
+  }
+}
+
+static void clearCreditAlertIfPrefix(const char* needle) {
+  if (!usageStats.creditAlertActive) return;
+  if (!needle || strstr(usageStats.creditAlertBadge, needle) != nullptr) {
+    usageStats.creditAlertActive = false;
+    usageStats.creditAlertBadge[0] = '\0';
+    displayFaceUpdateUsage(usageStats);
+  }
+}
+
+static void checkCreditThresholds() {
+  // 1. Deepgram USD balance threshold (when billing:read scope is enabled on key)
+  if (usageStats.dgBalanceKnown && usageStats.dgBalanceUsd >= 0.0f &&
+      usageStats.dgBalanceUsd <= DEEPGRAM_LOW_CREDIT_USD) {
+    char badge[24];
+    char msg[80];
+    char spoken[120];
+    snprintf(badge, sizeof(badge), "LOW DG $%.2f", usageStats.dgBalanceUsd);
+    snprintf(msg, sizeof(msg), "Deepgram credits low ($%.2f left)!", usageStats.dgBalanceUsd);
+    if (activeLang == LANG_ES) {
+      snprintf(spoken, sizeof(spoken),
+               "Aviso. Los cr\xC3\xA9""ditos de Deepgram est\xC3\xA1n bajos, quedan %.2f d\xC3\xB3lares.",
+               usageStats.dgBalanceUsd);
+    } else {
+      snprintf(spoken, sizeof(spoken),
+               "Heads up. Deepgram credits are low, with %.2f dollars remaining.",
+               usageStats.dgBalanceUsd);
+    }
+    // Only attempt cloud TTS verbal warning if balance is still > $0.05
+    triggerCreditAlert(badge, msg, true, (usageStats.dgBalanceUsd > 0.05f) ? spoken : nullptr);
+    return;
+  }
+
+  // 2. Groq daily request quota threshold
+  if (usageStats.llmReqRem >= 0 && usageStats.llmReqRem <= GROQ_LOW_REQ_THRESH) {
+    char badge[24];
+    char msg[80];
+    char spoken[120];
+    snprintf(badge, sizeof(badge), "GROQ %d/d", usageStats.llmReqRem);
+    snprintf(msg, sizeof(msg), "Groq daily quota critical (%d reqs left)!", usageStats.llmReqRem);
+    if (activeLang == LANG_ES) {
+      snprintf(spoken, sizeof(spoken),
+               "Aviso. La cuota diaria de Groq est\xC3\xA1 cr\xC3\xADtica, quedan %d solicitudes.",
+               usageStats.llmReqRem);
+    } else {
+      snprintf(spoken, sizeof(spoken),
+               "Warning. Groq daily quota is critical, with %d requests remaining.",
+               usageStats.llmReqRem);
+    }
+    triggerCreditAlert(badge, msg, true, spoken);
+    return;
+  }
+
+  // 3. Groq tokens-per-minute quota threshold
+  if (usageStats.llmTokRem >= 0 && usageStats.llmTokRem <= GROQ_LOW_TOK_THRESH) {
+    char badge[24];
+    char msg[80];
+    snprintf(badge, sizeof(badge), "GROQ %dt", usageStats.llmTokRem);
+    snprintf(msg, sizeof(msg), "Groq token quota low (%d tokens left)!", usageStats.llmTokRem);
+    const char* spoken = (activeLang == LANG_ES)
+        ? "Aviso. La cuota de tokens de Groq est\xC3\xA1 baja."
+        : "Warning. Groq token quota is running low.";
+    triggerCreditAlert(badge, msg, true, spoken);
+    return;
+  }
+
+  // Auto-clear Groq threshold alerts once quota recovers
+  clearCreditAlertIfPrefix("GROQ");
+}
+
+static void syncActiveTtsDisplay() {
+  const char* voiceDisp = getActiveTtsDisplay();
+  strncpy(usageStats.ttsModel, voiceDisp, sizeof(usageStats.ttsModel) - 1);
+  usageStats.ttsModel[sizeof(usageStats.ttsModel) - 1] = '\0';
+  displayFaceUpdateUsage(usageStats);
+}
+
+static void setActiveFaceProfile(FaceProfile p) {
+  activeFaceProfile = p;
+  displayFaceSetProfile(p);
+  syncActiveTtsDisplay();
+}
+
+static void setActiveLanguage(BotLanguage lang, const char* reason) {
+  if (activeLang != lang) {
+    activeLang = lang;
+    syncActiveTtsDisplay();
+    Serial.printf("[LANG] Switched -> %s (voice=%s, reason=%s)\n",
+                  (lang == LANG_ES) ? "SPANISH" : "ENGLISH",
+                  getActiveTtsVoice(),
+                  reason ? reason : "?");
+  }
+}
 
 static void initUsageMetadata() {
   strncpy(usageStats.sttProvider, STT_PROVIDER_NAME, sizeof(usageStats.sttProvider) - 1);
@@ -962,6 +1149,7 @@ static void recordSttAudioSec(float sec) {
     usageStats.dgBalanceUsd -= usd;
   }
   advanceUsageBucketsAndPublish();
+  checkCreditThresholds();
 }
 
 static void recordLlmUsage(uint32_t promptTok, uint32_t compTok,
@@ -978,6 +1166,7 @@ static void recordLlmUsage(uint32_t promptTok, uint32_t compTok,
   if (remTok >= 0) usageStats.llmTokRem   = remTok;
   if (limTok >= 0) usageStats.llmTokLimit = limTok;
   advanceUsageBucketsAndPublish();
+  checkCreditThresholds();
 }
 
 static void recordTtsUsage(size_t charCount) {
@@ -991,6 +1180,7 @@ static void recordTtsUsage(size_t charCount) {
     usageStats.dgBalanceUsd -= usd;
   }
   advanceUsageBucketsAndPublish();
+  checkCreditThresholds();
 }
 
 // One-shot startup check for exact Deepgram USD credit balance (uses sequential tlsClient)
@@ -1045,6 +1235,7 @@ static void fetchDeepgramBalance() {
         usageStats.dgBalanceKnown = true;
         Serial.printf("[BILLING] Deepgram remaining balance: $%.2f\n", totalUsd);
         displayFaceUpdateUsage(usageStats);
+        checkCreditThresholds();
       }
     }
   } else {
@@ -1062,20 +1253,78 @@ struct BotCommands {
   String face = "";
   String gear = "";
   String screen = "";
+  String lang = "";
 };
+
+static bool hasSpanishLexicalCue(const String& text) {
+  // Check unmistakable Spanish UTF-8 characters (¡, ¿, ñ, accented vowels)
+  if (text.indexOf("\xC2\xBF") >= 0 || text.indexOf("\xC2\xA1") >= 0 ||
+      text.indexOf("\xC3\xB1") >= 0 || text.indexOf("\xC3\x91") >= 0 ||
+      text.indexOf("\xC3\xA1") >= 0 || text.indexOf("\xC3\xA9") >= 0 ||
+      text.indexOf("\xC3\xAD") >= 0 || text.indexOf("\xC3\xB3") >= 0 ||
+      text.indexOf("\xC3\xBA") >= 0) {
+    return true;
+  }
+  String padded = " " + text + " ";
+  padded.toLowerCase();
+  static const char* cues[] = {
+    " hola", " gracias", " buenos dias", " buenas tardes", " buenas noches",
+    " como estas", " que tal", " por favor", " de nada", " puedes ", " quiero ",
+    " dime ", " cual es ", " donde ", " porque ", " necesito ", " cuentame ", " hablamos "
+  };
+  for (size_t i = 0; i < sizeof(cues) / sizeof(cues[0]); i++) {
+    if (padded.indexOf(cues[i]) >= 0) return true;
+  }
+  return false;
+}
+
+static bool detectExplicitLanguageSwitch(const String& prompt) {
+  String low = prompt;
+  low.toLowerCase();
+  if (low.indexOf("speak spanish") >= 0 || low.indexOf("switch to spanish") >= 0 ||
+      low.indexOf("spanish mode") >= 0 || low.indexOf("in spanish") >= 0 ||
+      low.indexOf("to spanish") >= 0 || low.indexOf("habla espanol") >= 0 ||
+      low.indexOf("habla espa\xC3\xB1ol") >= 0 || low.indexOf("en espanol") >= 0 ||
+      low.indexOf("en espa\xC3\xB1ol") >= 0 || low.indexOf("modo espanol") >= 0 ||
+      low.indexOf("modo espa\xC3\xB1ol") >= 0 || low.indexOf("a espanol") >= 0 ||
+      low.indexOf("a espa\xC3\xB1ol") >= 0) {
+    setActiveLanguage(LANG_ES, "voice trigger");
+    return true;
+  }
+  if (low.indexOf("speak english") >= 0 || low.indexOf("switch to english") >= 0 ||
+      low.indexOf("english mode") >= 0 || low.indexOf("in english") >= 0 ||
+      low.indexOf("to english") >= 0 || low.indexOf("habla ingles") >= 0 ||
+      low.indexOf("habla ingl\xC3\xA9s") >= 0 || low.indexOf("en ingles") >= 0 ||
+      low.indexOf("en ingl\xC3\xA9s") >= 0 || low.indexOf("modo ingles") >= 0 ||
+      low.indexOf("modo ingl\xC3\xA9s") >= 0 || low.indexOf("a ingles") >= 0 ||
+      low.indexOf("a ingl\xC3\xA9s") >= 0) {
+    setActiveLanguage(LANG_EN, "voice trigger");
+    return true;
+  }
+  return false;
+}
 
 static void applyVisualCommands(const String& face, const String& gear, const String& screen = "") {
   if (face == "cat" || face == "kitty" || face == "kawaii" || face == "neko") {
-    displayFaceSetProfile(PROFILE_CAT);
+    setActiveFaceProfile(PROFILE_CAT);
     Serial.println("[FACE] Switched profile -> KAWAII CAT");
   } else if (face == "bear" || face == "beaver" || face == "marmot" || face == "groundhog" || face == "woodchuck") {
-    displayFaceSetProfile(PROFILE_BEAVER);
+    setActiveFaceProfile(PROFILE_BEAVER);
     Serial.println("[FACE] Switched profile -> BEAR/BEAVER");
   } else if (face == "spongebob" || face == "sponge" || face == "sponge_bob") {
-    displayFaceSetProfile(PROFILE_SPONGEBOB);
+    setActiveFaceProfile(PROFILE_SPONGEBOB);
     Serial.println("[FACE] Switched profile -> SPONGEBOB");
+  } else if (face == "bmo" || face == "beemo") {
+    setActiveFaceProfile(PROFILE_BMO);
+    Serial.println("[FACE] Switched profile -> BMO (voice -> aura-2-amalthea-en)");
+  } else if (face == "jake" || face == "jake_the_dog" || face == "dog") {
+    setActiveFaceProfile(PROFILE_JAKE);
+    Serial.println("[FACE] Switched profile -> JAKE THE DOG");
+  } else if (face == "capybara" || face == "capy" || face == "carpincho") {
+    setActiveFaceProfile(PROFILE_CAPYBARA);
+    Serial.println("[FACE] Switched profile -> CAPYBARA");
   } else if (face == "tars" || face == "normal" || face == "default" || face == "robot") {
-    displayFaceSetProfile(PROFILE_TARS);
+    setActiveFaceProfile(PROFILE_TARS);
     Serial.println("[FACE] Switched profile -> TARS");
   }
 
@@ -1112,7 +1361,9 @@ static void applyInstantVoiceVisuals(const String& prompt) {
 
   bool wantsOff = (low.indexOf("take off") >= 0 || low.indexOf("remove") >= 0 ||
                    low.indexOf("off your") >= 0 || low.indexOf("no ") >= 0 ||
-                   low.indexOf("without") >= 0 || low.indexOf("clear") >= 0);
+                   low.indexOf("without") >= 0 || low.indexOf("clear") >= 0 ||
+                   low.indexOf("quitate") >= 0 || low.indexOf("qu\xC3\xADtate") >= 0 ||
+                   low.indexOf("sin ") >= 0);
 
   // Screen mode switching (Info Screen <-> Normal Chat Face Screen)
   if (low.indexOf("info screen") >= 0 || low.indexOf("token info") >= 0 ||
@@ -1132,29 +1383,47 @@ static void applyInstantVoiceVisuals(const String& prompt) {
     Serial.println("[SCREEN] Voice trigger -> FACE");
   }
 
-  // Face profiles (TARS, Kawaii Cat, Bear/Beaver/Marmot, SpongeBob)
+  // Face profiles (TARS, Kawaii Cat, Bear/Beaver/Marmot, SpongeBob, BMO, Jake, Capybara)
   if ((low.indexOf("cat face") >= 0 || low.indexOf("be a cat") >= 0 ||
        low.indexOf("kawaii") >= 0 || low.indexOf("kitty") >= 0 ||
-       low.indexOf("cat mode") >= 0 || low.indexOf("switch to cat") >= 0) &&
+       low.indexOf("cat mode") >= 0 || low.indexOf("switch to cat") >= 0 ||
+       low.indexOf("cara de gato") >= 0 || low.indexOf("gatito") >= 0) &&
       low.indexOf("stretch") < 0) {
-    displayFaceSetProfile(PROFILE_CAT);
+    setActiveFaceProfile(PROFILE_CAT);
     displayFaceSetScreen(SCREEN_FACE);
     Serial.println("[FACE] Voice trigger -> KAWAII CAT");
   } else if (low.indexOf("bear") >= 0 || low.indexOf("beaver") >= 0 ||
              low.indexOf("marmot") >= 0 || low.indexOf("groundhog") >= 0 ||
-             low.indexOf("woodchuck") >= 0) {
-    displayFaceSetProfile(PROFILE_BEAVER);
+             low.indexOf("woodchuck") >= 0 || low.indexOf("cara de oso") >= 0 ||
+             low.indexOf("castor") >= 0) {
+    setActiveFaceProfile(PROFILE_BEAVER);
     displayFaceSetScreen(SCREEN_FACE);
     Serial.println("[FACE] Voice trigger -> BEAR/BEAVER");
-  } else if (low.indexOf("spongebob") >= 0 || low.indexOf("sponge bob") >= 0) {
-    displayFaceSetProfile(PROFILE_SPONGEBOB);
+  } else if (low.indexOf("spongebob") >= 0 || low.indexOf("sponge bob") >= 0 ||
+             low.indexOf("bob esponja") >= 0) {
+    setActiveFaceProfile(PROFILE_SPONGEBOB);
     displayFaceSetScreen(SCREEN_FACE);
     Serial.println("[FACE] Voice trigger -> SPONGEBOB");
+  } else if (low.indexOf("bmo") >= 0 || low.indexOf("beemo") >= 0 ||
+             low.indexOf("b-mo") >= 0 || low.indexOf("be mo") >= 0) {
+    setActiveFaceProfile(PROFILE_BMO);
+    displayFaceSetScreen(SCREEN_FACE);
+    Serial.println("[FACE] Voice trigger -> BMO (voice -> aura-2-amalthea-en)");
+  } else if (low.indexOf("jake") >= 0 || low.indexOf("adventure time dog") >= 0) {
+    setActiveFaceProfile(PROFILE_JAKE);
+    displayFaceSetScreen(SCREEN_FACE);
+    Serial.println("[FACE] Voice trigger -> JAKE THE DOG");
+  } else if (low.indexOf("capybara") >= 0 || low.indexOf("capy") >= 0 ||
+             low.indexOf("cappy") >= 0 || low.indexOf("carpincho") >= 0 ||
+             low.indexOf("chiguiro") >= 0 || low.indexOf("chig\xC3\xBCiro") >= 0) {
+    setActiveFaceProfile(PROFILE_CAPYBARA);
+    displayFaceSetScreen(SCREEN_FACE);
+    Serial.println("[FACE] Voice trigger -> CAPYBARA");
   } else if (low.indexOf("normal face") >= 0 || low.indexOf("default face") >= 0 ||
              low.indexOf("tars face") >= 0 || low.indexOf("robot face") >= 0 ||
              low.indexOf("regular face") >= 0 || low.indexOf("reset face") >= 0 ||
-             low.indexOf("back to normal") >= 0) {
-    displayFaceSetProfile(PROFILE_TARS);
+             low.indexOf("back to normal") >= 0 || low.indexOf("cara normal") >= 0) {
+    setActiveFaceProfile(PROFILE_TARS);
     displayFaceSetScreen(SCREEN_FACE);
     if (low.indexOf("reset") >= 0 || low.indexOf("back to normal") >= 0) {
       displayFaceClearGear();
@@ -1166,13 +1435,15 @@ static void applyInstantVoiceVisuals(const String& prompt) {
   if (low.indexOf("space suit") >= 0 || low.indexOf("spacesuit") >= 0 ||
       low.indexOf("helmet") >= 0 || low.indexOf("astronaut") >= 0 ||
       low.indexOf("cosmonaut") >= 0 || low.indexOf("visor") >= 0 ||
-      low.indexOf("suit up") >= 0) {
+      low.indexOf("suit up") >= 0 || low.indexOf("traje espacial") >= 0 ||
+      low.indexOf("casco") >= 0) {
     displayFaceSetGear(GEAR_HELMET, !wantsOff);
     Serial.printf("[GEAR] Voice trigger Space Suit -> %s\n", wantsOff ? "OFF" : "ON");
   }
   if (low.indexOf("sunglass") >= 0 || low.indexOf("shades") >= 0 ||
       low.indexOf("wayfarer") >= 0 || low.indexOf("ray-ban") >= 0 ||
-      low.indexOf("rayban") >= 0 || low.indexOf("cool glasses") >= 0) {
+      low.indexOf("rayban") >= 0 || low.indexOf("cool glasses") >= 0 ||
+      low.indexOf("gafas de sol") >= 0 || low.indexOf("lentes de sol") >= 0) {
     displayFaceSetGear(GEAR_SUNGLASSES, !wantsOff);
     Serial.printf("[GEAR] Voice trigger Wayfarers -> %s\n", wantsOff ? "OFF" : "ON");
   }
@@ -1182,11 +1453,31 @@ static void applyInstantVoiceVisuals(const String& prompt) {
     Serial.println("[GEAR] Voice trigger -> CLEAR");
   }
 
-  // SomaFM Underground 80s Radio trigger
-  if (low.indexOf("80s") >= 0 || low.indexOf("eighties") >= 0 ||
-      low.indexOf("soma fm") >= 0 || low.indexOf("somafm") >= 0 ||
-      low.indexOf("play radio") >= 0 || low.indexOf("play the radio") >= 0 ||
-      low.indexOf("play some music") >= 0) {
+  // SomaFM Internet Radio triggers (Illinois Street Lounge, Bossa Beyond, Underground 80s)
+  if (low.indexOf("department store") >= 0 || low.indexOf("elevator music") >= 0 ||
+      low.indexOf("spongebob music") >= 0 || low.indexOf("sponge bob music") >= 0 ||
+      low.indexOf("tacky music") >= 0 || low.indexOf("soothing modern music") >= 0 ||
+      low.indexOf("cheesy music") >= 0 || low.indexOf("muzak") >= 0 ||
+      low.indexOf("musak") >= 0 || low.indexOf("waiting room music") >= 0 ||
+      low.indexOf("hold music") >= 0 || low.indexOf("lounge music") >= 0 ||
+      low.indexOf("illinois street") >= 0 || low.indexOf("bachelor pad") >= 0 ||
+      low.indexOf("exotica") >= 0 || low.indexOf("elevador") >= 0 ||
+      low.indexOf("ascensor") >= 0) {
+    pendingRadioStation = RADIO_LOUNGE;
+    pendingRadio = true;
+    Serial.println("[RADIO] Voice trigger -> SomaFM Illinois Street Lounge");
+  } else if (low.indexOf("bossa") >= 0 || low.indexOf("bosa") >= 0 ||
+             low.indexOf("brazilian") >= 0 || low.indexOf("brasil") >= 0 ||
+             low.indexOf("samba") >= 0) {
+    pendingRadioStation = RADIO_BOSSA;
+    pendingRadio = true;
+    Serial.println("[RADIO] Voice trigger -> SomaFM Bossa Beyond");
+  } else if (low.indexOf("80s") >= 0 || low.indexOf("eighties") >= 0 ||
+             low.indexOf("soma fm") >= 0 || low.indexOf("somafm") >= 0 ||
+             low.indexOf("play radio") >= 0 || low.indexOf("play the radio") >= 0 ||
+             low.indexOf("play some music") >= 0 || low.indexOf("los 80") >= 0 ||
+             low.indexOf("ochenta") >= 0) {
+    pendingRadioStation = RADIO_U80S;
     pendingRadio = true;
     Serial.println("[RADIO] Voice trigger -> SomaFM Underground 80s");
   }
@@ -1202,7 +1493,8 @@ static void applyInstantVoiceVisuals(const String& prompt) {
       low.indexOf("darts") >= 0 || low.indexOf("light cycle") >= 0 ||
       low.indexOf("lightcycle") >= 0 || low.indexOf("tron") >= 0 ||
       low.indexOf("asteroid") >= 0 || low.indexOf("goose") >= 0 ||
-      low.indexOf("honk") >= 0) {
+      low.indexOf("honk") >= 0 || low.indexOf("a dormir") >= 0 ||
+      low.indexOf("modo dormir") >= 0 || low.indexOf("ganso") >= 0) {
     pendingSleep = true;
     if (low.indexOf("star") >= 0 || low.indexOf("lightspeed") >= 0 ||
         low.indexOf("light speed") >= 0 || low.indexOf("hyperspace") >= 0) {
@@ -1221,7 +1513,8 @@ static void applyInstantVoiceVisuals(const String& prompt) {
       requestedScreensaver = 5;
     } else if (low.indexOf("asteroid") >= 0) {
       requestedScreensaver = 6;
-    } else if (low.indexOf("goose") >= 0 || low.indexOf("honk") >= 0) {
+    } else if (low.indexOf("goose") >= 0 || low.indexOf("honk") >= 0 ||
+               low.indexOf("ganso") >= 0) {
       requestedScreensaver = 7;
     } else {
       requestedScreensaver = -1; // Pick one of the 8 screensavers at random
@@ -1282,7 +1575,20 @@ static BotCommands extractBotCommands(String& reply) {
         pos = closeIdx + 1;
         continue;
       } else if (key == "RADIO") {
+        if (val.indexOf("lounge") >= 0 || val.indexOf("illstreet") >= 0 ||
+            val.indexOf("elevator") >= 0 || val.indexOf("muzak") >= 0) {
+          pendingRadioStation = RADIO_LOUNGE;
+        } else if (val.indexOf("bossa") >= 0 || val.indexOf("bosa") >= 0) {
+          pendingRadioStation = RADIO_BOSSA;
+        } else {
+          pendingRadioStation = RADIO_U80S;
+        }
         pendingRadio = true;
+        cleaned += reply.substring(pos, openIdx);
+        pos = closeIdx + 1;
+        continue;
+      } else if (key == "LANG" && val.length() > 0) {
+        cmds.lang = val;
         cleaned += reply.substring(pos, openIdx);
         pos = closeIdx + 1;
         continue;
@@ -1407,7 +1713,7 @@ static void playLittleFsSfx(const String& sfxName) {
 }
 
 // =============================================================================
-// STEP 4: SOMAFM UNDERGROUND 80s RADIO MODE (B BUTTON, CLAP, OR SHOUT TO STOP)
+// STEP 4: SOMAFM INTERNET RADIO MODE (B BUTTON, CLAP, OR SHOUT TO STOP)
 // =============================================================================
 static unsigned long radioStartMs = 0;
 static float radioMicFloor = 400.0f;
@@ -1415,9 +1721,10 @@ static float radioPeakFloor = 2000.0f;
 static int radioShoutHits = 0;
 static unsigned long radioLastClapMs = 0;
 static unsigned long radioLastMicLogMs = 0;
+static const char* activeRadioTag = "80s FM";
 
 static void onRadioTitleUpdate(const char* title) {
-  displayFaceSetCaption("80s FM", title);
+  displayFaceSetCaption(activeRadioTag, title);
 }
 
 static bool checkRadioInterrupt() {
@@ -1510,16 +1817,37 @@ static bool checkRadioInterrupt() {
   return false;
 }
 
-static void runSomaFM80sRadio() {
+static void runSomaFMRadio(RadioStation station) {
   pendingRadio = false;
-  Serial.println("[RADIO] Entering SomaFM Underground 80s mode (pausing Deepgram WSS)...");
+  const char* streamPath  = "/u80s-128-mp3";
+  const char* stationName = "SomaFM Underground 80s";
+  activeRadioTag          = "80s FM";
+
+  switch (station) {
+    case RADIO_BOSSA:
+      streamPath  = "/bossa-128-mp3";
+      stationName = "SomaFM Bossa Beyond";
+      activeRadioTag = "BOSSA";
+      break;
+    case RADIO_LOUNGE:
+      streamPath  = "/illstreet-128-mp3";
+      stationName = "SomaFM Illinois Street Lounge";
+      activeRadioTag = "LOUNGE";
+      break;
+    case RADIO_U80S:
+    default:
+      break;
+  }
+
+  Serial.printf("[RADIO] Entering %s mode (pausing Deepgram WSS)...\n", stationName);
   pauseDeepgramWSS(); // $0 STT spend + full SRAM for MP3DecoderHelix
 
   isSpeaking = true;
   currentState = STATE_SPEAKING;
   displayFaceSetScreen(SCREEN_FACE);
   displayFaceSetState(FACE_SPEAKING);
-  displayFaceSetCaption("80s FM", "Tuning SomaFM Underground 80s...");
+  String tuningMsg = String("Tuning ") + stationName + "...";
+  displayFaceSetCaption(activeRadioTag, tuningMsg.c_str());
 
   // Keep mic running locally ONLY for clap/shout stop detection (NOT sent to Deepgram)
   i2s_start(I2S_MIC_PORT);
@@ -1531,13 +1859,15 @@ static void runSomaFM80sRadio() {
   radioLastClapMs = 0;
   radioLastMicLogMs = 0;
 
-  bool ok = radioPlaySomaFM80s(I2S_SPEAKER_PORT,
-                               psramPlayBuf,
-                               HTTP_STREAM_BUF_SIZE,
-                               0.65f, // Music-only gain reduction (mastered tracks run hotter than TTS!)
-                               displayFaceSetSpeakLevel,
-                               onRadioTitleUpdate,
-                               checkRadioInterrupt);
+  bool ok = radioPlaySomaFM(streamPath,
+                            stationName,
+                            I2S_SPEAKER_PORT,
+                            psramPlayBuf,
+                            HTTP_STREAM_BUF_SIZE,
+                            0.65f, // Music-only gain reduction (mastered tracks run hotter than TTS!)
+                            displayFaceSetSpeakLevel,
+                            onRadioTitleUpdate,
+                            checkRadioInterrupt);
 
   displayFaceSetSpeakLevel(0.0f);
   drainSpeakerDMA();
@@ -1574,6 +1904,8 @@ static void enterSleepMode(int startSaver) {
 
   committedTranscript = "";
   interimTranscript = "";
+  utteranceEsHits = 0;
+  utteranceEnHits = 0;
   sleepNoiseFloor = 300.0f;
   sleepVoiceFrames = 0;
   sleepClapFrames = 0;
@@ -1618,6 +1950,76 @@ static void wakeFromSleep(const char* reason) {
 // GROQ LLM QUERY FUNCTION (INVARIANT 4: SINGLE-TLS SEQUENCING & PSRAM JSON)
 // =============================================================================
 static int sessionGroqTokens = 0;
+
+static String buildLiveTelemetryPrompt() {
+  char buf[580];
+  float elapsedMin = (float)(millis() - sessionStartMs) / 60000.0f;
+  if (elapsedMin < 0.1f) elapsedMin = 0.1f;
+
+  char clockStr[36] = "unknown";
+  struct tm ti;
+  if (getLocalTime(&ti, 0)) {
+    strftime(clockStr, sizeof(clockStr), "%a %b %d %Y %I:%M %p", &ti);
+  }
+
+  float dgSessUsd  = usageStats.sttSessionUsd + usageStats.ttsSessionUsd;
+  float totSessUsd = dgSessUsd + usageStats.llmSessionUsd;
+  float dgBurnPerHr = (dgSessUsd / elapsedMin) * 60.0f;
+
+  char dgLine[220];
+  if (usageStats.dgBalanceKnown && usageStats.dgBalanceUsd >= 0.0f) {
+    char forecast[88] = "warming up";
+    if (dgBurnPerHr > 0.0005f && elapsedMin >= 0.5f) {
+      float hrsLeft = usageStats.dgBalanceUsd / dgBurnPerHr;
+      if (hrsLeft >= 48.0f) {
+        snprintf(forecast, sizeof(forecast), "~%.1f days (~%.0f active hrs) at $%.3f/hr",
+                 hrsLeft / 24.0f, hrsLeft, dgBurnPerHr);
+      } else if (hrsLeft >= 1.0f) {
+        snprintf(forecast, sizeof(forecast), "~%.1f active hrs at $%.3f/hr", hrsLeft, dgBurnPerHr);
+      } else {
+        snprintf(forecast, sizeof(forecast), "~%.0f active min at $%.3f/hr", hrsLeft * 60.0f, dgBurnPerHr);
+      }
+    } else {
+      float sttHrs = (usageStats.dgBalanceUsd / STT_USD_PER_MIN) / 60.0f;
+      snprintf(forecast, sizeof(forecast), "~%.1f hrs continuous STT (burn rate warming up)", sttHrs);
+    }
+    snprintf(dgLine, sizeof(dgLine),
+             "Deepgram balance=$%.2f (alert<=$%.2f; runway=%s). "
+             "Session STT=%.0fs ($%.4f @ $0.0052/min), TTS=%u chars ($%.4f @ $0.03/1k).",
+             usageStats.dgBalanceUsd, DEEPGRAM_LOW_CREDIT_USD, forecast,
+             usageStats.sttAudioSec, usageStats.sttSessionUsd,
+             (unsigned int)usageStats.ttsSessionChars, usageStats.ttsSessionUsd);
+  } else {
+    snprintf(dgLine, sizeof(dgLine),
+             "Deepgram balance=unavailable (key lacks billing:read). "
+             "Session STT=%.0fs ($%.4f @ $0.0052/min), TTS=%u chars ($%.4f @ $0.03/1k).",
+             usageStats.sttAudioSec, usageStats.sttSessionUsd,
+             (unsigned int)usageStats.ttsSessionChars, usageStats.ttsSessionUsd);
+  }
+
+  char groqLine[180];
+  if (usageStats.llmReqRem >= 0 && usageStats.llmReqLimit > 0) {
+    snprintf(groqLine, sizeof(groqLine),
+             "Groq (%s) quota=%d/%d reqs/day, %d/%d tok/min (rate limits, not USD). "
+             "Session LLM=%u tok ($%.5f @ $0.075/1M in, $0.30/1M out).",
+             LLM_MODEL_DISPLAY,
+             usageStats.llmReqRem, usageStats.llmReqLimit,
+             usageStats.llmTokRem >= 0 ? usageStats.llmTokRem : 0,
+             usageStats.llmTokLimit > 0 ? usageStats.llmTokLimit : 0,
+             (unsigned int)usageStats.llmSessionTok, usageStats.llmSessionUsd);
+  } else {
+    snprintf(groqLine, sizeof(groqLine),
+             "Groq (%s) session=%u tok ($%.5f @ $0.075/1M in, $0.30/1M out).",
+             LLM_MODEL_DISPLAY,
+             (unsigned int)usageStats.llmSessionTok, usageStats.llmSessionUsd);
+  }
+
+  snprintf(buf, sizeof(buf),
+           " LIVE TELEMETRY (if asked about time, credits, quotas, burn rate, or runway, use ONLY these exact numbers; never invent rates): "
+           "Time=%s; Session=%.1f min; TotalSpend=$%.4f; %s %s",
+           clockStr, elapsedMin, totSessUsd, dgLine, groqLine);
+  return String(buf);
+}
 
 void sendToGroq(String prompt) {
   prompt.trim();
@@ -1679,7 +2081,16 @@ void sendToGroq(String prompt) {
 
   JsonObject sys = messages.add<JsonObject>();
   sys["role"] = "system";
-  sys["content"] = SYSTEM_PROMPT;
+  String fullSysPrompt = SYSTEM_PROMPT;
+  if (activeLang == LANG_ES) {
+    fullSysPrompt += " Active language: Spanish. Reply naturally in Spanish (dry, concise TARS style). "
+                     "If the user asks to switch to English, reply in English and append [LANG:en].";
+  } else {
+    fullSysPrompt += " Active language: English. Reply naturally in English. "
+                     "If the user speaks Spanish or asks for Spanish, reply in Spanish and append [LANG:es].";
+  }
+  fullSysPrompt += buildLiveTelemetryPrompt();
+  sys["content"] = fullSysPrompt;
 
   for (int i = 0; i < historyCount; i++) {
     JsonObject msg = messages.add<JsonObject>();
@@ -1749,6 +2160,14 @@ void sendToGroq(String prompt) {
   } else {
     Serial.printf("[LLM] Groq request failed, HTTP code: %d\n", httpCode);
     Serial.println(http.getString());
+    if (httpCode == 402 || httpCode == 429) {
+      char msg[80];
+      snprintf(msg, sizeof(msg), "Groq credit/rate limit hit (HTTP %d)!", httpCode);
+      const char* spoken = (activeLang == LANG_ES)
+          ? "Aviso. Se alcanz\xC3\xB3 el l\xC3\xADmite de cuota de Groq."
+          : "Heads up. Groq rate or credit limit reached.";
+      triggerCreditAlert("GROQ LIMIT!", msg, true, spoken);
+    }
     tlsClient.stop();
   }
 
@@ -1757,6 +2176,11 @@ void sendToGroq(String prompt) {
   Serial.println("--------------------------\n");
 
   BotCommands cmds = extractBotCommands(assistantReply);
+  if (cmds.lang == "es" || cmds.lang == "spanish" || cmds.lang == "espanol") {
+    setActiveLanguage(LANG_ES, "LLM tag");
+  } else if (cmds.lang == "en" || cmds.lang == "english" || cmds.lang == "ingles") {
+    setActiveLanguage(LANG_EN, "LLM tag");
+  }
   if (cmds.face.length() > 0) {
     applyVisualCommands(cmds.face, "");
   }
@@ -1781,7 +2205,7 @@ void sendToGroq(String prompt) {
   }
 
   if (pendingRadio) {
-    runSomaFM80sRadio();
+    runSomaFMRadio(pendingRadioStation);
     return;
   }
 
@@ -1818,6 +2242,18 @@ static void queueFinalTranscript(String final_transcript, const char* triggerNam
     pendingGoodbye = true;
   }
 
+  // Bilingual auto-detect + explicit EN/ES voice toggle
+  if (!detectExplicitLanguageSwitch(final_transcript)) {
+    if (utteranceEsHits > utteranceEnHits ||
+        (utteranceEsHits == 0 && utteranceEnHits == 0 && hasSpanishLexicalCue(final_transcript))) {
+      setActiveLanguage(LANG_ES, "auto-detect");
+    } else if (utteranceEnHits > utteranceEsHits) {
+      setActiveLanguage(LANG_EN, "auto-detect");
+    }
+  }
+  utteranceEsHits = 0;
+  utteranceEnHits = 0;
+
   pendingPrompt = final_transcript;
   hasPendingPrompt = true;
 }
@@ -1829,9 +2265,19 @@ void webSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
   switch (type) {
     case WStype_DISCONNECTED:
       Serial.println("[WSS] Deepgram WebSocket Disconnected.");
+      if (wsActive && WiFi.status() == WL_CONNECTED && currentState == STATE_LISTENING) {
+        dgConsecDisconnects++;
+        if (dgConsecDisconnects == DG_WSS_REJECT_ALERT_COUNT) {
+          triggerCreditAlert("DG CREDITS?",
+                             "Deepgram WSS rejected! Out of credits?",
+                             true);
+        }
+      }
       break;
 
     case WStype_CONNECTED: {
+      dgConsecDisconnects = 0;
+      clearCreditAlertIfPrefix("DG CREDITS");
       Serial.printf("[WSS] Deepgram WebSocket Connected: %s\n", (const char*)payload);
       Serial.println("[WSS] Sending StartRequest...");
       String startReq = buildStartRequest();
@@ -1873,6 +2319,25 @@ void webSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
             chunkCount++;
             committedTranscript += current + " ";
             interimTranscript = "";
+
+            // Track Deepgram Nova-3 multilingual per-chunk / per-word language tags
+            JsonArray langs = doc["channel"]["alternatives"][0]["languages"];
+            if (!langs.isNull()) {
+              for (JsonVariant lv : langs) {
+                const char* lc = lv.as<const char*>();
+                if (lc && strncmp(lc, "es", 2) == 0) utteranceEsHits += 2;
+                else if (lc && strncmp(lc, "en", 2) == 0) utteranceEnHits += 2;
+              }
+            }
+            JsonArray words = doc["channel"]["alternatives"][0]["words"];
+            if (!words.isNull()) {
+              for (JsonObject wObj : words) {
+                const char* wl = wObj["language"];
+                if (wl && strncmp(wl, "es", 2) == 0) utteranceEsHits++;
+                else if (wl && strncmp(wl, "en", 2) == 0) utteranceEnHits++;
+              }
+            }
+
             String liveText = committedTranscript;
             liveText.trim();
             displayFaceSetCaption("YOU", liveText.c_str());
@@ -2110,6 +2575,29 @@ void setup() {
 void loop() {
   if (wsActive) {
     webSocket.loop();
+  }
+
+  // Play queued alert chime + verbal TTS warning outside WebSocket/HTTP callbacks
+  if (pendingAlertChime && !isSpeaking && !hasPendingPrompt && !bootGreetingPending &&
+      currentState != STATE_SLEEP) {
+    pendingAlertChime = false;
+    String speechToSpeak = pendingAlertSpeech;
+    pendingAlertSpeech = "";
+
+    char savedBadge[24];
+    strncpy(savedBadge, usageStats.creditAlertBadge, sizeof(savedBadge) - 1);
+    savedBadge[sizeof(savedBadge) - 1] = '\0';
+
+    playLittleFsSfx("chime_alert");
+
+    if (speechToSpeak.length() > 0 && WiFi.status() == WL_CONNECTED) {
+      displayFaceStartSpeech("ALERT", speechToSpeak.c_str());
+      playTTS(speechToSpeak);
+    } else if (usageStats.creditAlertActive && savedBadge[0]) {
+      char restoreMsg[64];
+      snprintf(restoreMsg, sizeof(restoreMsg), "Low/out of API credits (%s)!", savedBadge);
+      displayFaceSetCaption("ALERT", restoreMsg);
+    }
   }
 
   // Process queued prompt outside WebSocket event callback (single-TLS sequencing)

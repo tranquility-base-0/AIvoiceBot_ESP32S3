@@ -25,7 +25,10 @@ enum FaceProfile {
   PROFILE_TARS = 0,
   PROFILE_CAT,       // Kawaii Cat (body to text box, multi-expression dot eyes)
   PROFILE_BEAVER,    // Kawaii Bear / Beaver / Marmot (body to text box)
-  PROFILE_SPONGEBOB  // SpongeBob
+  PROFILE_SPONGEBOB, // SpongeBob
+  PROFILE_BMO,       // BMO (Adventure Time mint-teal console face)
+  PROFILE_JAKE,      // Jake the Dog (Adventure Time golden face + floppy jowls)
+  PROFILE_CAPYBARA   // Chill Capybara with a tangerine perched on its head
 };
 
 enum ScreenMode {
@@ -51,7 +54,7 @@ struct UsageTelemetry {
   char ttsModel[24]    = "aura-2-orion";
 
   // Unit pricing labels
-  char sttCostUnit[14] = "$0.0048/m";
+  char sttCostUnit[14] = "$0.0052/m";
   char llmCostUnit[14] = "$0.08/1M";
   char ttsCostUnit[14] = "$0.03/1k";
 
@@ -62,6 +65,10 @@ struct UsageTelemetry {
   int   llmReqLimit    = -1;    // Groq x-ratelimit-limit-requests
   int   llmTokRem      = -1;    // Groq x-ratelimit-remaining-tokens (TPM)
   int   llmTokLimit    = -1;    // Groq x-ratelimit-limit-tokens
+
+  // Critical low-credit / quota alert state
+  bool creditAlertActive = false;
+  char creditAlertBadge[24] = "";
 
   // Session usage & estimated USD spend
   float    sttAudioSec      = 0.0f;

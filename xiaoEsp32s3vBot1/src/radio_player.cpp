@@ -70,23 +70,27 @@ static void radioPcmCallback(MP3FrameInfo &info, short *pcm_buffer, size_t len, 
   i2s_write(gRadioCtx.speakerPort, pcm_buffer, monoCount * sizeof(int16_t), &bw, portMAX_DELAY);
 }
 
-static bool connectSomaHost(WiFiClient& client, const char* host, const char* path, int& outMetaInt) {
+static bool sendIcecastGetAndParseHeaders(Client& client, const char* host, uint16_t port,
+                                          const char* path, int& outMetaInt) {
   outMetaInt = 0;
-  Serial.printf("[RADIO] Connecting to http://%s%s ...\n", host, path);
-  if (!client.connect(host, 80, 5000)) {
-    Serial.printf("[RADIO] TCP connect failed to %s\n", host);
-    return false;
+  if (port == 80 || port == 443) {
+    client.printf("GET %s HTTP/1.1\r\n"
+                  "Host: %s\r\n"
+                  "User-Agent: TARS-ESP32S3/1.0\r\n"
+                  "Icy-MetaData: 1\r\n"
+                  "Connection: close\r\n\r\n",
+                  path, host);
+  } else {
+    client.printf("GET %s HTTP/1.1\r\n"
+                  "Host: %s:%u\r\n"
+                  "User-Agent: TARS-ESP32S3/1.0\r\n"
+                  "Icy-MetaData: 1\r\n"
+                  "Connection: close\r\n\r\n",
+                  path, host, (unsigned int)port);
   }
 
-  client.printf("GET %s HTTP/1.1\r\n"
-                "Host: %s\r\n"
-                "User-Agent: TARS-ESP32S3/1.0\r\n"
-                "Icy-MetaData: 1\r\n"
-                "Connection: close\r\n\r\n",
-                path, host);
-
   unsigned long t0 = millis();
-  while (!client.available() && millis() - t0 < 5000) {
+  while (!client.available() && millis() - t0 < 6000) {
     delay(10);
   }
   if (!client.available()) {
@@ -96,7 +100,7 @@ static bool connectSomaHost(WiFiClient& client, const char* host, const char* pa
   }
 
   bool okStatus = false;
-  while (client.connected() && millis() - t0 < 6000) {
+  while (client.connected() && millis() - t0 < 7000) {
     String line = client.readStringUntil('\n');
     line.trim();
     if (line.length() == 0) break; // End of headers
@@ -120,6 +124,15 @@ static bool connectSomaHost(WiFiClient& client, const char* host, const char* pa
   return true;
 }
 
+static bool connectSomaHost(WiFiClient& client, const char* host, const char* path, int& outMetaInt) {
+  Serial.printf("[RADIO] Connecting to http://%s%s ...\n", host, path);
+  if (!client.connect(host, 80, 5000)) {
+    Serial.printf("[RADIO] TCP connect failed to %s\n", host);
+    return false;
+  }
+  return sendIcecastGetAndParseHeaders(client, host, 80, path, outMetaInt);
+}
+
 static void parseAndEmitIcyTitle(const char* metaBuf, int metaLen, void (*onTitle)(const char*)) {
   if (!onTitle || !metaBuf || metaLen <= 0) return;
   String s = String(metaBuf).substring(0, metaLen);
@@ -137,32 +150,16 @@ static void parseAndEmitIcyTitle(const char* metaBuf, int metaLen, void (*onTitl
   }
 }
 
-bool radioPlaySomaFM80s(i2s_port_t speakerPort,
-                        uint8_t* psramBuf,
-                        size_t bufSize,
-                        float amplification,
-                        void (*onLevel)(float),
-                        void (*onTitle)(const char* title),
-                        bool (*shouldStop)()) {
-  if (WiFi.status() != WL_CONNECTED || !psramBuf || bufSize < 512) return false;
-
-  static const char* hosts[3] = {"ice2.somafm.com", "ice1.somafm.com", "ice4.somafm.com"};
-  const char* streamPath = "/u80s-128-mp3";
-
-  WiFiClient client;
-  int icyMetaInt = 0;
-  bool connected = false;
-  for (int h = 0; h < 3; h++) {
-    if (connectSomaHost(client, hosts[h], streamPath, icyMetaInt)) {
-      connected = true;
-      break;
-    }
-  }
-  if (!connected) {
-    Serial.println("[RADIO] ERROR: Could not connect to any SomaFM server.");
-    return false;
-  }
-
+static bool pumpConnectedIcecastStream(Client& client,
+                                       int icyMetaInt,
+                                       const char* stationName,
+                                       i2s_port_t speakerPort,
+                                       uint8_t* psramBuf,
+                                       size_t bufSize,
+                                       float amplification,
+                                       void (*onLevel)(float),
+                                       void (*onTitle)(const char* title),
+                                       bool (*shouldStop)()) {
   gRadioCtx.speakerPort = speakerPort;
   gRadioCtx.gain = amplification;
   gRadioCtx.currentRate = 0;
@@ -178,7 +175,8 @@ bool radioPlaySomaFM80s(i2s_port_t speakerPort,
   mp3->begin();
 
   if (onTitle) {
-    onTitle("SomaFM Underground 80s (B/Clap stops)");
+    String banner = String(stationName ? stationName : "Radio") + " (B/Clap stops)";
+    onTitle(banner.c_str());
   }
 
   // Icecast metadata parser state
@@ -189,7 +187,7 @@ bool radioPlaySomaFM80s(i2s_port_t speakerPort,
   int metaWriteIdx = 0;
   char metaBuf[512];
 
-  const size_t readCap = (bufSize > 1024) ? 1024 : bufSize;
+  const size_t readCap = (bufSize > 2048) ? 2048 : bufSize;
   unsigned long lastDataMs = millis();
 
   while (client.connected() || client.available() > 0) {
@@ -270,4 +268,50 @@ bool radioPlaySomaFM80s(i2s_port_t speakerPort,
 
   if (onLevel) onLevel(0.0f);
   return true;
+}
+
+bool radioPlaySomaFM(const char* streamPath,
+                     const char* stationName,
+                     i2s_port_t speakerPort,
+                     uint8_t* psramBuf,
+                     size_t bufSize,
+                     float amplification,
+                     void (*onLevel)(float),
+                     void (*onTitle)(const char* title),
+                     bool (*shouldStop)()) {
+  if (WiFi.status() != WL_CONNECTED || !psramBuf || bufSize < 512 || !streamPath || !streamPath[0]) {
+    return false;
+  }
+
+  static const char* hosts[4] = {"ice2.somafm.com", "ice1.somafm.com", "ice4.somafm.com", "ice5.somafm.com"};
+
+  WiFiClient client;
+  int icyMetaInt = 0;
+  bool connected = false;
+  for (int h = 0; h < 4; h++) {
+    if (connectSomaHost(client, hosts[h], streamPath, icyMetaInt)) {
+      connected = true;
+      break;
+    }
+  }
+  if (!connected) {
+    Serial.printf("[RADIO] ERROR: Could not connect to any SomaFM server for %s.\n", streamPath);
+    return false;
+  }
+
+  return pumpConnectedIcecastStream(client, icyMetaInt, stationName,
+                                    speakerPort, psramBuf, bufSize,
+                                    amplification, onLevel, onTitle, shouldStop);
+}
+
+bool radioPlaySomaFM80s(i2s_port_t speakerPort,
+                        uint8_t* psramBuf,
+                        size_t bufSize,
+                        float amplification,
+                        void (*onLevel)(float),
+                        void (*onTitle)(const char* title),
+                        bool (*shouldStop)()) {
+  return radioPlaySomaFM("/u80s-128-mp3", "SomaFM Underground 80s",
+                         speakerPort, psramBuf, bufSize,
+                         amplification, onLevel, onTitle, shouldStop);
 }

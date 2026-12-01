@@ -2956,9 +2956,9 @@ static void drawSaverGoose(int W, int H, float t) {
     drawMusicNote(nx, ny, tilePal[(n + beatIdx) % 5]);
   }
 
-  // Real goose.png boogying with juicy squash-and-stretch, rhythmic tilt, and 2-beat flip!
+  // Real goose.png boogying with juicy squash-and-stretch, rhythmic tilt, and 4-beat flip!
   if (gooseSpriteReady) {
-    bool flipX = ((beatIdx / 2) & 1) != 0;
+    bool flipX = ((beatIdx / 4) & 1) != 0;
     float swayX = sinf(t * 2.1f * 3.14159265f * 0.5f) * 28.0f;
     float hopY  = bounce * 18.0f;
     float tilt  = sinf(t * 2.1f * 3.14159265f) * 14.0f;
